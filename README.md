@@ -114,6 +114,10 @@ Web OTA 不能上传 `firmware-merged.bin`。合成镜像路径见 [指南](GUID
 2026-11-23 用户确认当前设备测试没有问题，见[更新说明](docs/releases/v1.3.1.md)和
 [实机记录](docs/HARDWARE-TEST-2026-11-21.md)。未逐项记录的压力与故障场景仍列在
 [验收清单](docs/HARDWARE-TEST-CHECKLIST.md)，便于后续回归。
+
+**v1.3.2 性能优化候选版正在 master 上等待实机验收，尚未创建 tag 或发行附件。**
+候选改动、构建数据和剩余测试项见[候选版说明](docs/releases/v1.3.2.md)；
+下面的下载入口仍指向已发布的 v1.3.1。
 预编译的**合成固件镜像**（`firmware-merged.bin`，从偏移 `0x0` 烧写）附在
 [**Releases**](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases)
 页面。合成镜像打包了 bootloader + partition table + 应用程序 + LittleFS

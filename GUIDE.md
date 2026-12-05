@@ -36,7 +36,7 @@
 15. [性能与已知上限](#15-性能与已知上限)
 16. [故障排查](#16-故障排查)
 17. [架构说明](#17-架构说明)
-18. [v1.3.1 部署与回归检查](#18-v131-部署与回归检查)
+18. [v1.3.2 部署与回归检查](#18-v132-部署与回归检查)
 
 ---
 
@@ -603,11 +603,12 @@ python 3.98/merged-adblock-epd/tools/make_release.py
 
 ---
 
-## 18. v1.3.1 部署与回归检查
+## 18. v1.3.2 部署与回归检查
 
-本版为正式版，见[更新说明](docs/releases/v1.3.1.md)。已有设备建议只升级
-应用 `firmware.bin`，保留 LittleFS / NVS，不运行 `uploadfs`。上传时可填写发行附件
-`SHA256SUMS.txt` 中对应 **firmware.bin** 的 SHA-256；即使未填写摘要，也必须通过
+当前 `master` 是 **v1.3.2 性能优化候选版，尚未创建 tag 或发行附件**；v1.3.1 仍是
+Latest。候选版说明见[更新说明](docs/releases/v1.3.2.md)。已有设备建议只升级
+应用 `firmware.bin`，保留 LittleFS / NVS，不运行 `uploadfs`；候选版尚未发布时先从
+源码构建。上传时可填写对应 `firmware.bin` 的 SHA-256；即使未填写摘要，也必须通过
 完整长度、ESP32-S2 头部和 ESP-IDF 应用镜像校验才激活。OTA 失败不重启；成功响应后
 延后重启。未启用未认证的 ArduinoOTA 服务，升级入口为 Web 或串口。
 升级中不要断电；镜像校验不是签名或防降级机制。
@@ -640,8 +641,9 @@ C++ 测试编译固件共享算法与真实面板驱动，以模拟 GPIO / 时�
 不是另一份 Python 实现。测试不覆盖真实电气时序、无线网络 / TLS 握手及掉电行为。
 2026-11-21 起已完成完整烧写、启动自检、密码持久化及屏幕目视检查；阶段日志版本
 经过应用升级和软件复位，两轮各完成两帧正常刷新。2026-11-23 用户确认当前设备
-测试没有问题，见[本次实机记录](docs/HARDWARE-TEST-2026-11-21.md)。未提供逐项数据的
-联网、更新失败保护和长跑场景，继续按[实机验收清单](docs/HARDWARE-TEST-CHECKLIST.md)记录。
+测试没有问题，见[本次实机记录](docs/HARDWARE-TEST-2026-11-21.md)。v1.3.2 的源码与构建验证
+已完成，但屏幕空闲刷新、统计保存、上传并发和长跑仍需按
+[实机验收清单](docs/HARDWARE-TEST-CHECKLIST.md)继续验证。
 
 *问题或修复：请在
 [issue tracker](https://github.com/youkum/esp32s2-mini-epaper-adblock/issues) 提 issue。*

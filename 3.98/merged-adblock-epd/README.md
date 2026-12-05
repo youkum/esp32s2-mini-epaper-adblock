@@ -90,4 +90,5 @@ node tools/check_font.js
 原生测试需 g++ / clang++，或 `--compiler C:/工具路径/zig.exe`。测试显式开启断言，
 不能用 `NDEBUG` 空断言制造通过。新状态、配置及接口见根目录指南第 18 节，
 实机记录和后续回归项目见[验收清单](../../docs/HARDWARE-TEST-CHECKLIST.md)。
-正式版及升级方式见[更新说明](../../docs/releases/v1.3.1.md)。
+当前源码对应 [v1.3.2 候选版说明](../../docs/releases/v1.3.2.md)；v1.3.1 仍是 Latest，
+候选版完成实机验收后再生成发行附件。
