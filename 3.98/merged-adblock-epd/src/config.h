@@ -60,6 +60,8 @@ extern uint8_t* colorBuf;
 // 时间。仪表盘是被人偶尔查看的，不是被人一直盯着的，因此刷新
 // 周期以分钟计。
 static const uint32_t DASH_REFRESH_MS = 3UL * 60UL * 1000UL;
+// 数据没有变化时，只定期刷新 uptime 与更新时间。
+static const uint32_t DASH_IDLE_REFRESH_MS = 30UL * 60UL * 1000UL;
 
 // ── 文件系统 ─────────────────────────────────────────────────
 // Arduino 的 LittleFS.begin() 默认使用分区标签 "spiffs"，对其他

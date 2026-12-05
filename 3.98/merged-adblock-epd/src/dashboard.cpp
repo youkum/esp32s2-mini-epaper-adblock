@@ -35,6 +35,7 @@ struct FrameStats {
   char ip[20];
 };
 static FrameStats snapshot;
+static DashboardRefreshPolicy refreshPolicy;
 
 // ── 布局网格 ───────────────────────────────────────────────────────────
 // 整屏共用一套网格。所有位置都用这些常量表达，使分隔线、
@@ -276,16 +277,47 @@ static void copyLine(char* dst, const char* src) {
   dst[39] = 0;
 }
 
-void dashboardDraw() {
-  if (epdRefreshActive()) return;
+static void hashBytes(uint64_t& hash, const void* data, size_t length) {
+  const uint8_t* bytes = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < length; ++i) {
+    hash ^= bytes[i];
+    hash *= 0x100000001b3ULL;
+  }
+}
+
+static void hashWord(uint64_t& hash, uint32_t value) {
+  uint8_t bytes[4] = {uint8_t(value), uint8_t(value >> 8), uint8_t(value >> 16), uint8_t(value >> 24)};
+  hashBytes(hash, bytes, sizeof(bytes));
+}
+
+static uint64_t dashboardFingerprint() {
+  uint64_t hash = 0xcbf29ce484222325ULL;
+  hashWord(hash, snapshot.blocked); hashWord(hash, snapshot.allowed);
+  hashWord(hash, snapshot.allBlocked); hashWord(hash, snapshot.peak);
+  for (int i = 0; i < HIST_SLOTS; ++i) hashWord(hash, snapshot.hours[i]);
+  hashBytes(hash, snapshot.ip, strlen(snapshot.ip));
+  for (int i = 0; i < LIST_ROWS * 2; ++i) {
+    hashBytes(hash, s_top[i].domain, strlen(s_top[i].domain) + 1);
+    hashWord(hash, s_top[i].count); hashWord(hash, s_top[i].error);
+  }
+  return hash;
+}
+
+bool dashboardDraw(bool force) {
+  if (epdRefreshActive()) return false;
   snapshot.blocked = trackerTodayBlocked(); snapshot.allowed = trackerTodayTotal();
   snapshot.allBlocked = trackerAllTimeBlocked(); snapshot.uptime = deviceUptimeSec();
   snapshot.peak = trackerPeakHour(); snapshot.now = time(nullptr);
   strncpy(snapshot.ip, deviceIpStr(), sizeof(snapshot.ip)-1);
   for (int i=0; i<HIST_SLOTS; ++i) snapshot.hours[i] = trackerHourBlocked(i);
   trackerGetTop(s_top, LIST_ROWS * 2);
+  const uint32_t now = millis();
+  const uint64_t fingerprint = dashboardFingerprint();
+  if (!refreshPolicy.due(force, now, DASH_IDLE_REFRESH_MS, fingerprint)) return false;
   s_screen = SCREEN_DASHBOARD;
   flushScreen();
+  refreshPolicy.mark(now, fingerprint);
+  return true;
 }
 
 void dashboardMessage(const char* line1, const char* line2, const char* line3) {

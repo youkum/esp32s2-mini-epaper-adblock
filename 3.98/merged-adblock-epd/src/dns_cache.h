@@ -2,6 +2,31 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+
+// 固定 128 项直接映射缓存，避免重复域名反复进行 LittleFS 二分查找。
+class HashLookupCache {
+ public:
+  enum Result : uint8_t { Unknown = 0, Miss = 1, Hit = 2 };
+  Result get(uint64_t hash) const {
+    const Entry& entry = entries[slot(hash)];
+    return entry.key == hash ? Result(entry.result) : Unknown;
+  }
+  void put(uint64_t hash, bool hit) {
+    Entry& entry = entries[slot(hash)];
+    entry.key = hash;
+    entry.result = hit ? Hit : Miss;
+  }
+  void clear() { for (Entry& entry : entries) entry.result = Unknown; }
+ private:
+  struct Entry { uint64_t key = 0; uint8_t result = Unknown; };
+  static size_t slot(uint64_t hash) { return size_t(hash ^ (hash >> 32)) & (COUNT - 1); }
+  static constexpr size_t COUNT = 128;
+  Entry entries[COUNT] = {};
+};
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
 inline uint16_t dns16(const uint8_t* p) { return uint16_t(p[0])<<8 | p[1]; }
 inline uint32_t dns32(const uint8_t* p) { return uint32_t(dns16(p))<<16 | dns16(p+2); }
 inline void dnsPut32(uint8_t* p, uint32_t n) { p[0]=n>>24; p[1]=n>>16; p[2]=n>>8; p[3]=n; }

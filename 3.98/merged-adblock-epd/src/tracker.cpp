@@ -4,6 +4,7 @@
 
 // ── 存储 ────────────────────────────────────────────────────
 static TopCounter<TOPN_KEEP> top;
+static ClockCache localClock;
 
 static uint32_t histBlocked[HIST_SLOTS];
 static uint32_t histTotal[HIST_SLOTS];
@@ -12,18 +13,6 @@ static uint32_t todayBlocked = 0, todayTotal = 0;
 static uint32_t allBlocked   = 0, allTotal   = 0;
 
 static const char* TOTALS_PATH = "/totals.cfg";
-
-// ── 辅助函数 ────────────────────────────────────────────────
-// 当前本地小时，时钟尚未同步时返回 -1。直方图直接跳过
-// 没有时间戳的流量，而不是把它塞进 0 时槽位——那会让午夜
-// 显得人为地繁忙。
-static int histHourNow() {
-  time_t now = time(nullptr);
-  if (now < 1700000000) return -1;   // 早于 2023 年 11 月 => NTP 尚未同步
-  struct tm t;
-  localtime_r(&now, &t);
-  return t.tm_hour;
-}
 
 // ── 初始化 / 持久化 ─────────────────────────────────────────
 void trackerInit() {
@@ -57,6 +46,20 @@ void trackerRollDay() {
   for (int i = 0; i < HIST_SLOTS; i++) { histBlocked[i] = 0; histTotal[i] = 0; }
 }
 
+// 本地时间与跨日判断每分钟最多执行一次；DNS 热路径只读缓存。
+void trackerServiceClock(uint32_t nowMs) {
+  if (!localClock.due(nowMs, 60000UL)) return;
+  time_t now = time(nullptr);
+  struct tm value;
+  if (now <= 1700000000 || !localtime_r(&now, &value)) {
+    localClock.set(nowMs, 0, -1, -1);
+    return;
+  }
+  const int previous = localClock.synced() ? localClock.dateKey() : -1;
+  const int dateKey = (value.tm_year + 1900) * 1000 + value.tm_yday;
+  localClock.set(nowMs, now, dateKey, value.tm_hour);
+  if (previous >= 0 && previous != dateKey) { trackerRollDay(); trackerSave(); }
+}
 // ── 记录 ────────────────────────────────────────────────────
 // 每个 DNS 查询都会执行到这里，因此必须保持无内存分配且有
 // 确定上界：只对最多 12 个完整域名候选做线性扫描和有界上浮，不用 String，
@@ -64,7 +67,7 @@ void trackerRollDay() {
 void trackerRecord(const char* domain, bool blocked) {
   if (blocked) { todayBlocked++; allBlocked++; } else { todayTotal++; allTotal++; }
 
-  int hour = histHourNow();
+  int hour = localClock.hour();
   if (hour >= 0 && hour < HIST_SLOTS) {
     histTotal[hour]++;
     if (blocked) histBlocked[hour]++;

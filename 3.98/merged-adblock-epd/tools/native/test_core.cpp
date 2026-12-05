@@ -3,6 +3,8 @@
 #include "dns_cache.h"
 #include "http_reader.h"
 #include "epd_driver.h"
+#include "tracker.h"
+#include "dashboard.h"
 #include "config.h"
 #include <cassert>
 #include <vector>
@@ -52,6 +54,33 @@ struct MemoryIO {
 static int checks=0;
 static void test(bool v){assert(v);++checks;}
 int main(){
+  ClockCache clock;
+  test(clock.due(1000,60000));
+  clock.set(1000,1700000001,2026120,13);
+  test(clock.synced() && clock.epoch()==1700000001 && clock.dateKey()==2026120 && clock.hour()==13);
+  test(!clock.due(60999,60000));
+  test(clock.due(61000,60000));
+
+  HashLookupCache hashes;
+  test(hashes.get(42)==HashLookupCache::Unknown);
+  hashes.put(42,true);
+  test(hashes.get(42)==HashLookupCache::Hit);
+  hashes.put(42,false);
+  test(hashes.get(42)==HashLookupCache::Miss);
+  hashes.put(1,true);hashes.put(257,false);
+  test(hashes.get(1)==HashLookupCache::Unknown);
+  hashes.clear();test(hashes.get(257)==HashLookupCache::Unknown);
+
+  DashboardRefreshPolicy refresh;
+  test(refresh.due(false,1000,1800000,123));
+  refresh.mark(1000,123);
+  test(!refresh.due(false,180999,1800000,123));
+  test(refresh.due(false,181000,1800000,124));
+  test(refresh.due(true,181000,1800000,123));
+  refresh.mark(1000,123);
+  test(!refresh.due(false,1800999,1800000,123));
+  test(refresh.due(false,1801000,1800000,123));
+
   TopCounter<12> top;TopEntry out[12];
   top.record("a.example");top.record("b.example");top.record("b.example");top.get(out,12);
   test(std::string(out[0].domain)=="b.example" && out[0].count==2 && out[0].error==0);

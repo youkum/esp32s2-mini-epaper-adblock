@@ -2,8 +2,30 @@
 #define ADBLOCK_TRACKER_H
 
 #include <Arduino.h>
+#include <time.h>
 #include "top_counter.h"
 
+// 本地时间只每分钟转换一次，DNS 热路径直接读取缓存。
+class ClockCache {
+ public:
+  bool due(uint32_t nowMs, uint32_t intervalMs) const {
+    return !sampled || uint32_t(nowMs - sampledAtMs) >= intervalMs;
+  }
+  void set(uint32_t nowMs, time_t newEpoch, int newDateKey, int newHour) {
+    sampledAtMs = nowMs; epochData = newEpoch; dateKeyData = newDateKey;
+    hourData = newHour; sampled = true;
+  }
+  bool synced() const { return sampled && epochData > 1700000000; }
+  time_t epoch() const { return epochData; }
+  int dateKey() const { return dateKeyData; }
+  int hour() const { return hourData; }
+ private:
+  uint32_t sampledAtMs = 0;
+  time_t epochData = 0;
+  int dateKeyData = 0;
+  int hourData = -1;
+  bool sampled = false;
+};
 // ── E-Paper 仪表盘的数据来源 ─────────────────────────────────
 // DNS 引擎对它裁定的每个查询都会调用 trackerRecord()。
 // 屏幕渲染的一切都源自这一次调用，因此这里的计数器是
@@ -14,6 +36,7 @@ static const int TOPN_KEEP    = 12;   // 固定候选容量（Top N 是其近似
 static const int HIST_SLOTS   = 24;   // 当天每小时一个桶
 
 void trackerInit();
+void trackerServiceClock(uint32_t nowMs);
 void trackerRecord(const char* domain, bool blocked);
 void trackerGetTop(TopEntry* out, int n);
 

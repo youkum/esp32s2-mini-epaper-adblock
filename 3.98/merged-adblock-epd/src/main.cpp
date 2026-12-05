@@ -131,6 +131,7 @@ uint32_t hashTableOffset = 0;
 uint8_t* bloomFilter = nullptr;
 uint32_t bloomBits = 0;
 uint8_t bloomK = 0;
+static HashLookupCache hashLookupCache;
 
 static bool bloomMayContain(uint64_t h64) {
   if (!bloomFilter || bloomBits == 0 || bloomK == 0) return true;
@@ -962,6 +963,7 @@ static bool readBlocklistHeader(File& f, uint32_t& count, uint32_t& bits, uint8_
 }
 
 static bool loadBlocklist() {
+  hashLookupCache.clear();
   if (blocklist) blocklist.close();
   free(bloomFilter);
   bloomFilter = nullptr;
@@ -1527,20 +1529,7 @@ void loop() {
   static uint32_t cacheSweep=0;
   if(now-cacheSweep>=1000) { dnsCache.expire(now); cacheSweep=now; }
 
-  // 时钟跨过一天后就轮转一次当日汇总。`lastDay` 初值取 -1，让 NTP
-  // 对时落地后的第一次 tick 只记录日期；否则首次同步时时钟从
-  // 1970 年跳到今天会被当成跨日，清掉当天的计数。
-  static int lastDay = -1;
-  struct tm tmNow;
-  time_t t = time(nullptr);
-  if (t > 1700000000 && localtime_r(&t, &tmNow)) {
-    if (lastDay == -1) lastDay = tmNow.tm_mday;
-    if (lastDay != -1 && lastDay != tmNow.tm_mday) {
-      trackerRollDay();
-      trackerSave();
-    }
-    lastDay = tmNow.tm_mday;
-  }
+  trackerServiceClock(now);
 
   // BOOT 键使用非阻塞去抖；按住或松开时仍服务 DNS/HTTP。
   static bool rawPressed = false;
@@ -1581,8 +1570,9 @@ void loop() {
   }
   if (!portalMode && !epdRefreshActive() &&
       (pendingRefresh || now - lastDashMs >= DASH_REFRESH_MS)) {
+    const bool forceRefresh = pendingRefresh;
     pendingRefresh = false;
-    dashboardDraw();
+    dashboardDraw(forceRefresh);
     lastDashMs = now;
   }
 
