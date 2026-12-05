@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """构建器失败保护和非 2 次幂 Bloom 参数的回归检查。"""
-import pathlib, subprocess, sys, tempfile, unittest
+import pathlib, re, subprocess, sys, tempfile, unittest
 from build_blocklist import fnv64, bloom_positions
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 class BuilderRegression(unittest.TestCase):
@@ -22,6 +22,16 @@ class BuilderRegression(unittest.TestCase):
                     elif case.startswith('bits'):args+=['--bloom-bits',{'bits0':'0','bitsnegative':'-1','bitshuge':'16777217'}[case]]
                     self.assertNotEqual(self.run_builder(*args).returncode,0)
                     self.assertEqual(out.read_bytes(),b'old-list')
+    def test_dashboard_poll_guard(self):
+        text=(ROOT/'src/dashboard_html.h').read_text(encoding='utf-8')
+        self.assertIn('loading=false',text)
+        self.assertIn('if(loading)return',text)
+        self.assertIn('if(!document.hidden)load()',text)
+        script=re.search(r'<script>(.*?)</script>',text,re.S).group(1)
+        with tempfile.TemporaryDirectory() as d:
+            path=pathlib.Path(d)/'dashboard.js';path.write_text(script,encoding='utf-8')
+            self.assertEqual(subprocess.run(['node','--check',str(path)],capture_output=True).returncode,0)
+
     def test_non_power_two_file(self):
         with tempfile.TemporaryDirectory() as d:
             root=pathlib.Path(d);out=root/'out.bin';source=root/'source.txt';source.write_text('example.com\n')

@@ -81,6 +81,20 @@ int main(){
   test(!refresh.due(false,1800999,1800000,123));
   test(refresh.due(false,1801000,1800000,123));
 
+  TrackerSavePolicy save;
+  save.start(1000);
+  test(!save.due(600999,600000));
+  save.markDirty();
+  test(!save.due(600999,600000));
+  test(save.due(601000,600000));
+  save.markSaved(601000);
+  test(!save.due(1210999,600000));
+  save.markDirty();
+  test(save.due(1211000,600000));
+  save.markAttempt(1211000);
+  test(!save.due(1810999,600000));
+  test(save.due(1811000,600000));
+
   TopCounter<12> top;TopEntry out[12];
   top.record("a.example");top.record("b.example");top.record("b.example");top.get(out,12);
   test(std::string(out[0].domain)=="b.example" && out[0].count==2 && out[0].error==0);

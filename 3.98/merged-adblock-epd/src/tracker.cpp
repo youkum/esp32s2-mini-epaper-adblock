@@ -5,6 +5,8 @@
 // ── 存储 ────────────────────────────────────────────────────
 static TopCounter<TOPN_KEEP> top;
 static ClockCache localClock;
+static TrackerSavePolicy savePolicy;
+static const uint32_t TOTALS_SAVE_INTERVAL_MS = 600000UL;
 
 static uint32_t histBlocked[HIST_SLOTS];
 static uint32_t histTotal[HIST_SLOTS];
@@ -16,6 +18,7 @@ static const char* TOTALS_PATH = "/totals.cfg";
 
 // ── 初始化 / 持久化 ─────────────────────────────────────────
 void trackerInit() {
+  savePolicy.start(millis());
   top.clear();
   for (int i = 0; i < HIST_SLOTS; i++) { histBlocked[i] = 0; histTotal[i] = 0; }
   todayBlocked = todayTotal = 0;
@@ -31,12 +34,15 @@ void trackerLoad() {
   f.close();
 }
 
-void trackerSave() {
-  File f = LittleFS.open(TOTALS_PATH, "w");
-  if (!f) return;
-  f.println(String(allBlocked));
-  f.println(String(allTotal));
-  f.close();
+void trackerSave(bool force) {
+  const uint32_t now = millis();
+  if (!force && !savePolicy.due(now, TOTALS_SAVE_INTERVAL_MS)) return;
+  File f = LittleFS.open("/totals.tmp", "w");
+  bool ok = f && f.println(String(allBlocked)) && f.println(String(allTotal));
+  if (f) { f.flush(); f.close(); }
+  ok = ok && LittleFS.rename("/totals.tmp", TOTALS_PATH);
+  if (!ok) { LittleFS.remove("/totals.tmp"); savePolicy.markAttempt(now); return; }
+  savePolicy.markSaved(now);
 }
 
 // ── 日切换 ──────────────────────────────────────────────────
@@ -58,13 +64,14 @@ void trackerServiceClock(uint32_t nowMs) {
   const int previous = localClock.synced() ? localClock.dateKey() : -1;
   const int dateKey = (value.tm_year + 1900) * 1000 + value.tm_yday;
   localClock.set(nowMs, now, dateKey, value.tm_hour);
-  if (previous >= 0 && previous != dateKey) { trackerRollDay(); trackerSave(); }
+  if (previous >= 0 && previous != dateKey) trackerRollDay();
 }
 // ── 记录 ────────────────────────────────────────────────────
 // 每个 DNS 查询都会执行到这里，因此必须保持无内存分配且有
 // 确定上界：只对最多 12 个完整域名候选做线性扫描和有界上浮，不用 String，
 // 不用 malloc。
 void trackerRecord(const char* domain, bool blocked) {
+  savePolicy.markDirty();
   if (blocked) { todayBlocked++; allBlocked++; } else { todayTotal++; allTotal++; }
 
   int hour = localClock.hour();

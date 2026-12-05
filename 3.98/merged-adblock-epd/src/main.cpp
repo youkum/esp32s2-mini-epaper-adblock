@@ -1509,7 +1509,7 @@ void setup() {
 
 void loop() {
   uint32_t loopStarted=micros();
-  if(restartAt && int32_t(millis()-restartAt)>=0) { cancelDownload=true; ESP.restart(); }
+  if(restartAt && int32_t(millis()-restartAt)>=0) { cancelDownload=true; trackerSave(true); ESP.restart(); }
   // 收尾仍在进行中的面板刷新。一帧流式写入完成后，玻璃面板还需要
   // 约 15 s 才能稳定，这段时间就花在这里而不是绘图调用内部，
   // 因此 DNS 仍能持续得到应答。
@@ -1605,7 +1605,6 @@ void loop() {
         (unsigned)ESP.getFreePsram());
   }
 
-  static uint32_t lastSave = 0;
-  if (now - lastSave >= 300000UL) { trackerSave(); lastSave = now; }
+  trackerSave();
   uint32_t elapsedUs=micros()-loopStarted; if(elapsedUs>maxLoopUs) maxLoopUs=elapsedUs;
 }

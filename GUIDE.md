@@ -335,7 +335,7 @@ nslookup doubleclick.net 192.168.10.190
 | 管理员密码 | 修改 `admin` 密码 |
 
 **认证模型。** Web 控制台使用 Basic Auth（`admin` + 密码），页面每 5 s 拉取
-`/stats`。所有受保护的写接口还检查 CSRF `token`（128 bit，旧短 token 自动迁移）。
+`/stats`；同一页面不会并发叠加请求，标签页隐藏时暂停轮询。所有受保护的写接口还检查 CSRF `token`（128 bit，旧短 token 自动迁移）。
 固件 / 列表上传在 `START` 阶段就检查 URL 中的 token 或 `X-CSRF-Token`，
 不是写完才检查。AP 配网的 `/setwifi` 不要求认证。
 页面为局域网 HTTP 服务，应在可信局域网中使用；不要把管理端口映射到公网。

@@ -80,6 +80,7 @@
 - TopN 为固定 12 项 Space-Saving，保存完整域名；count 为上界，count-error 为下界，
   不能把估计榜单描述成无限域名集合的精确统计。
 - 只有累计总数持久化到 `/totals.cfg`；今日统计、每小时直方图及域名排行重启后重置。
+  保存只在计数变化后按 10 分钟间隔执行，先写 `/totals.tmp` 并 rename；主动重启前强制保存。
 - `src/cjk_font.cpp` 是由 `tools/gen_cjk_font.py` 生成的 16x16 点阵表。
   缺字运行时显示为空白；修改屏上文字后使用有适用许可的字体重生成，再跑缺字检查和预览。
   默认生成器使用 SimHei，其点阵再分发许可尚未确认。普通构建不需要安装字体或 Pillow。
@@ -87,6 +88,7 @@
   不能因重新生成而把中文注释改回英文。
 - 控制台是 `src/dashboard_html.h` 中的 PROGMEM 字符串，修改页面时同时更新
   `DASHBOARD_ETAG`，防止旧页面缓存。保持中文、自包含，不新增 CDN 或外部字体。
+  页面 `/stats` 轮询必须防重入，页面隐藏时暂停；修改后跑 node --check。
 - Basic Auth 用户固定为 `admin`；`/auth.cfg` 第 1 行是密码，第 2 行是 CSRF token。
   密码每次开机通过串口打印，保留这条恢复方式。配置修改接口校验 token；
   二进制上传在 START 阶段检查 Basic Auth 与 128 bit CSRF token，失败不写 flash。

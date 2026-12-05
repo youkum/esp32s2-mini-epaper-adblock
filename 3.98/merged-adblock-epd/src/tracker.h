@@ -26,6 +26,20 @@ class ClockCache {
   int hourData = -1;
   bool sampled = false;
 };
+class TrackerSavePolicy {
+ public:
+  void start(uint32_t nowMs) { lastMs = nowMs; started = true; dirty = false; }
+  void markDirty() { dirty = true; }
+  bool due(uint32_t nowMs, uint32_t intervalMs) const {
+    return dirty && (!started || uint32_t(nowMs - lastMs) >= intervalMs);
+  }
+  void markSaved(uint32_t nowMs) { lastMs = nowMs; started = true; dirty = false; }
+  void markAttempt(uint32_t nowMs) { lastMs = nowMs; started = true; }
+ private:
+  uint32_t lastMs = 0;
+  bool started = false;
+  bool dirty = false;
+};
 // ── E-Paper 仪表盘的数据来源 ─────────────────────────────────
 // DNS 引擎对它裁定的每个查询都会调用 trackerRecord()。
 // 屏幕渲染的一切都源自这一次调用，因此这里的计数器是
@@ -52,7 +66,7 @@ uint32_t trackerAllTimeTotal();
 
 // 累计总量跨重启保留（持久化到 LittleFS）。
 void trackerLoad();
-void trackerSave();
+void trackerSave(bool force = false);
 
 // 由 DNS 路径在发现日期变化时调用。
 void trackerRollDay();

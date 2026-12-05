@@ -158,13 +158,16 @@ button.primary:hover{filter:brightness(1.09)}
 <div class="toast" id="t"></div>
 <script>
 var $=function(i){return document.getElementById(i)};
-var TK="",upInit=false;
+var TK="",upInit=false,loading=false;
 function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]})}
 function fmt(n){return (n==null?0:n).toLocaleString("en-US")}
 function toast(m){var t=$("t");t.textContent=m;t.classList.add("on");setTimeout(function(){t.classList.remove("on")},1900)}
 function tile(k,v,u){return '<div class="tile"><div class="k">'+k+'</div><div class="v">'+v+(u?'<u>'+u+'</u>':'')+'</div></div>'}
 function kv(k,v){return '<div class="kv"><span>'+k+'</span><span>'+v+'</span></div>'}
 async function load(){
+  if(loading)return;
+  loading=true;
+  try {
   var d;
   try{ var r=await fetch("/stats",{cache:"no-store"}); d=await r.json(); }catch(e){ $("sd").className="dot off"; return }
   TK=d.token;
@@ -199,6 +202,7 @@ async function load(){
     kv("自动更新",(d.upiv>0?'<span class="tag ok">每 '+d.upiv+' 小时</span>':'<span class="tag off">已关闭</span>'));
   if(!upInit){ $("upurl").value=d.upurl||""; $("upiv").value=String(d.upiv); $("dns1").value=d.dnsPrimary; $("dns2").value=d.dnsSecondary; upInit=true; }
   $("wform").action="/setwifi?token="+encodeURIComponent(TK);
+  } finally { loading=false; }
 }
 async function ban(ip){ await fetch("/ban?token="+TK+"&ip="+encodeURIComponent(ip)); toast("已更新"); load() }
 async function addB(){ var d=$("d2").value.trim(); if(!d) return; var r=await fetch("/addblock?token="+TK+"&d="+encodeURIComponent(d)); if(r.ok)$("d2").value=""; toast(await r.text()); load() }
@@ -239,6 +243,7 @@ function bindUpload(formId,path){
   });
 }
 bindUpload("fwform","/update"); bindUpload("blform","/blocklist-upload");
-load(); setInterval(load,5000);
+load(); setInterval(function(){if(!document.hidden)load()},5000);
+document.addEventListener("visibilitychange",function(){if(!document.hidden)load()});
 </script></body></html>
 )HTML";
