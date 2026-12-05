@@ -52,6 +52,7 @@
 - `0x83` 行窗必须由数据行 d 推导：`d < H/2 -> 2d+1`，否则 `2(H-1-d)`。
   奇数窗口承接图像上半部分，偶数窗口倒序承接下半部分。顺序递增的窗口计数器
   会造成重复 / 镜像画面，BUSY 日志仍可能正常。
+- `getClient()` 保留最近客户端快速路径；同一客户端连续查询不得每次线性扫描全部客户端。
 - `trackerRecord()` 在每次 DNS 查询时调用：不使用 `String`、`malloc`、日志或 libc 时间转换。
   `trackerServiceClock()` 每分钟最多读取一次本地时间，DNS 热路径只读 `ClockCache`；跨日判断也在该入口完成。
   `trackerGetTop()` 的 Top 10 结果每帧计算一次，不在 9 个分带中重复计算。
@@ -66,7 +67,8 @@
 - 远程任务只拥有网络和 `/blocklist.tmp`，关闭文件后通过队列通知主循环安装。
   禁止任务改全局 Bloom / 主表句柄，禁止与本地列表上传 / OTA 并行更新。
   HTTPS 需 PEM CA 和 NTP 对时，不得 setInsecure；响应头 / 分块解析必须有长度和时间上界。
-  WebServer multipart 仍同步解析，本地上传可能暂停 DNS，不得声称完全无阻塞。
+  WebServer multipart 仍同步解析；OTA / 规则上传回调必须在每个分块后调用 `serviceBackgroundIo()`，
+  但不能把同步解析描述为完全无阻塞。
 - WiFi 凭据按 `/wifi.cfg`、已填写的 `secrets.h`、ESP-IDF NVS 的顺序选择一组，
   不是连接失败后轮流试完三组。保留 NVS 回退，便于继承原板卡已有网络。
 - `LittleFS.begin()` 必须显式传入 `LFS_PARTITION`：分区标签是 `littlefs`，

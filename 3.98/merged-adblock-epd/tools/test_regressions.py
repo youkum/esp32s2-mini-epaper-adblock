@@ -22,6 +22,13 @@ class BuilderRegression(unittest.TestCase):
                     elif case.startswith('bits'):args+=['--bloom-bits',{'bits0':'0','bitsnegative':'-1','bitshuge':'16777217'}[case]]
                     self.assertNotEqual(self.run_builder(*args).returncode,0)
                     self.assertEqual(out.read_bytes(),b'old-list')
+    def test_upload_services_background_io(self):
+        text=(ROOT/'src/main.cpp').read_text(encoding='utf-8')
+        self.assertIn('static void serviceBackgroundIo()',text)
+        self.assertGreaterEqual(text.count('serviceBackgroundIo();'),3)
+        self.assertIn('esp_ota_write',text)
+        self.assertIn('blocklistUpload.write',text)
+
     def test_dashboard_poll_guard(self):
         text=(ROOT/'src/dashboard_html.h').read_text(encoding='utf-8')
         self.assertIn('loading=false',text)

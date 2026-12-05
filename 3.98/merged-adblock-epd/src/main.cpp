@@ -302,7 +302,7 @@ static bool saveBanned() {
 
 // ---- 客户端表 ----
 struct Dev { uint32_t ip; uint8_t mac[6]; uint32_t blocked, allowed, lastSeen; bool banned; };
-Dev clients[MAX_CLIENTS]; int numClients = 0;
+Dev clients[MAX_CLIENTS]; int numClients = 0; static int lastClientSlot = -1;
 uint32_t totalBlocked = 0, totalAllowed = 0;
 
 static void getMac(uint32_t ip, uint8_t* mac) {
@@ -313,8 +313,15 @@ static void getMac(uint32_t ip, uint8_t* mac) {
     if (etharp_find_addr(nif, &ipa, &eth, &ipret) >= 0 && eth) { memcpy(mac, eth->addr, 6); return; }
 }
 static Dev* getClient(uint32_t ip) {
+  if (lastClientSlot >= 0 && lastClientSlot < numClients && clients[lastClientSlot].ip == ip) {
+    clients[lastClientSlot].lastSeen = millis();
+    return &clients[lastClientSlot];
+  }
   for (int i = 0; i < numClients; i++)
-    if (clients[i].ip == ip) { clients[i].lastSeen = millis(); return &clients[i]; }
+    if (clients[i].ip == ip) {
+      clients[i].lastSeen = millis(); lastClientSlot = i;
+      return &clients[i];
+    }
   int slot = numClients;
   if (numClients >= MAX_CLIENTS) {
     int oldest = 0;
@@ -328,6 +335,7 @@ static Dev* getClient(uint32_t ip) {
   c->ip = ip; c->blocked = c->allowed = 0; c->lastSeen = millis();
   c->banned = isBannedIP(ip);
   getMac(ip, c->mac);
+  lastClientSlot = slot;
   return c;
 }
 
@@ -647,6 +655,17 @@ static void handleTcpDns() {
       ++dnsTimeouts; tcpDnsReply(tcpQuery,dnsQuestionEnd(tcpQuery,tcpGot));
     }
   }
+}
+// WebServer 的 multipart 上传仍同步执行；每个分块后主动服务 DNS 和面板，
+// 避免整段 OTA / 规则上传期间完全停止解析。
+static void serviceBackgroundIo() {
+  if (WiFi.status() == WL_CONNECTED) {
+    handleDns();
+    pollUpstream(dnsBuf, sizeof(dnsBuf));
+    handleTcpDns();
+    expirePending();
+  }
+  epdServiceRefresh();
 }
 // ---- 认证（Basic Auth + CSRF token）----
 String authPassword;
@@ -1214,6 +1233,7 @@ static void handleUpdate() {
     esp_err_t err=esp_ota_write(otaHandle,up.buf,up.currentSize);
     if(err!=ESP_OK) { otaFail("OTA 写入失败："+String(esp_err_to_name(err))); return; }
     mbedtls_sha256_update_ret(&otaHash,up.buf,up.currentSize); otaBytes+=up.currentSize;
+    serviceBackgroundIo();
   } else if(up.status==UPLOAD_FILE_END && otaAccepted) {
     if(otaBytes!=otaExpected || up.totalSize!=otaExpected) { otaFail("固件上传不完整"); return; }
     uint8_t digest[32]; mbedtls_sha256_finish_ret(&otaHash,digest); mbedtls_sha256_free(&otaHash);
@@ -1256,6 +1276,7 @@ static void handleBlocklistUpload() {
       updateStatus="规则长度不符、超时或写入失败"; failRules(); return;
     }
     transferBytes=done+up.currentSize;
+    serviceBackgroundIo();
   } else if(up.status==UPLOAD_FILE_END && ruleAccepted) {
     bool complete=up.totalSize==transferTotal.load() && transferBytes.load()==transferTotal.load();
     blocklistUpload.close();
@@ -1517,14 +1538,7 @@ void loop() {
   serviceDownload();
   serviceUploads();
 
-  if (WiFi.status() == WL_CONNECTED) {
-    handleDns();
-    pollUpstream(dnsBuf, sizeof(dnsBuf));
-    handleTcpDns();
-    expirePending();
-  }
-
-  epdServiceRefresh();
+  serviceBackgroundIo();
   uint32_t now = millis();
   static uint32_t cacheSweep=0;
   if(now-cacheSweep>=1000) { dnsCache.expire(now); cacheSweep=now; }

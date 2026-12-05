@@ -448,8 +448,8 @@ TLS 握手另有 10 s 上限。支持 Content-Length、chunked 和连接关闭�
 
 不使用 `setInsecure()`；未配置 CA / 未对时拒绝 HTTPS。HTTP 只宜用于可信本地来源，
 不能证明数据来源真实性。结构校验不检查排序或 Bloom 内容；使用已通过构建器测试的文件。
-本地上传仍由同步 WebServer 解析 multipart，慢客户端和 flash 写入可能暂停 DNS，
-不能把后台下载优化宣传成所有上传完全无阻塞。
+本地上传仍由同步 WebServer 解析 multipart，但 OTA / 规则上传在每个分块后调用
+`serviceBackgroundIo()` 服务 DNS 和面板；慢客户端或等待网络时仍可能有短暂停顿，不能宣称完全零阻塞。
 
 ### 自定义单个域名
 

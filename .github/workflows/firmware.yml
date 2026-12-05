@@ -11,8 +11,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: 运行共享 C++ 与脚本回归
@@ -29,7 +29,7 @@ jobs:
           python -m platformio run -d 3.98/merged-adblock-epd -e s2mini -t buildfs
           python 3.98/merged-adblock-epd/tools/make_release.py
       - name: 保存构建产物（不自动发布）
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: s2mini-test-firmware
           path: |
