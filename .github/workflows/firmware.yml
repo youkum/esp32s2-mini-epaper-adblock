@@ -28,11 +28,27 @@ jobs:
           python -m platformio run -d 3.98/merged-adblock-epd -e s2mini
           python -m platformio run -d 3.98/merged-adblock-epd -e s2mini -t buildfs
           python 3.98/merged-adblock-epd/tools/make_release.py
+      - name: 整理测试镜像与本次构建的校验值
+        run: |
+          project=3.98/merged-adblock-epd
+          mkdir package
+          cp "$project"/.pio/build/s2mini/{firmware,littlefs}.bin "$project/firmware-merged.bin" package/
+          cp -R README.md GUIDE.md LICENSE CREDITS.md THIRD-PARTY-NOTICES.md docs package/
+          cp --parents "$project"/{AGENTS.md,partitions.csv,src/config.h,tools/dns_probe.py} package/
+          cd package
+          printf '源码提交 %s\n构建记录 %s/%s/actions/runs/%s\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > BUILD.txt
+          cat >> BUILD.txt <<'EOF'
+          ESP32-S2 mini 测试固件，尚待真机验收。请先核对 SHA256SUMS.txt 和 GUIDE.md 第 5 节。
+          保留配置升级只在 Web OTA 选择 firmware.bin。
+          firmware-merged.bin 从 0x0 写入会覆盖 NVS 与 LittleFS，仅用于首次部署或重新初始化。
+          littlefs.bin 是文件系统镜像，写入会覆盖配置。不要把它上传到 Web OTA。
+          EOF
+          sha256sum firmware.bin firmware-merged.bin littlefs.bin > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
       - name: 保存构建产物（不自动发布）
         uses: actions/upload-artifact@v7
         with:
           name: s2mini-test-firmware
-          path: |
-            3.98/merged-adblock-epd/.pio/build/s2mini/firmware.bin
-            3.98/merged-adblock-epd/.pio/build/s2mini/littlefs.bin
-            3.98/merged-adblock-epd/firmware-merged.bin
+          path: package/
+          if-no-files-found: error

@@ -8,8 +8,8 @@
 一块主板、一块屏、一根电源线，为使用该 DNS 的客户端拦截已列入黑名单的域名。
 DNS 拦截不能移除同域名承载的广告；浏览器或 App 的 DoH / 私有 DNS 可能绕过它。
 
-面板每 3 分钟刷新一次，显示设备自己拦截到的数据——今日拦截数、拦截率、
-每小时直方图与 Top 域名；与此同时 DNS 引擎在后台持续应答查询。其余功能
+面板每 3 分钟检查一次数据。统计变化时刷新，空闲时最多等 30 分钟更新运行时间。
+屏幕显示今日拦截数、拦截率、每小时直方图与 Top 域名。DNS 引擎在后台持续应答查询。其余功能
 （按客户端的统计、自定义规则、封禁列表、blocklist 更新、OTA、密码）都在
 固件自带的中文 Web 控制台里。
 
@@ -55,7 +55,7 @@ DNS 拦截不能移除同域名承载的广告；浏览器或 App 的 DoH / 私�
   实时数据块、每小时图表、Top 域名表、按客户端的行、自定义域名 chips、
   blocklist 自动更新 URL、固件 / blocklist 上传、**管理员密码修改**表单，
   以及「立即刷新屏幕」按钮。
-* **电子纸仪表盘，每 3 分钟刷新**：今日拦截数、总查询数与拦截率、
+* **电子纸仪表盘，按数据变化刷新**：今日拦截数、总查询数与拦截率、
   24 条每小时直方图、Top 被拦截域名，以及含累计值与 uptime 的页脚。
 * **可自恢复的 WiFi 配置**：按 `/wifi.cfg` → `secrets.h` → ESP-IDF NVS
   选择一组凭据，不在失败后轮试所有来源。开机超时进入 `AdBlock-Setup`；
@@ -85,21 +85,20 @@ DNS 拦截不能移除同域名承载的广告；浏览器或 App 的 DoH / 私�
 
 ## 快速开始
 
+**已有同分区设备**可直接使用 Web OTA。先保留原固件和配置备份，再到控制台的「设备」卡片选择
+`firmware.bin`，填写同包校验值并点击「升级固件」。**不要上传合成镜像或执行 `uploadfs`**。
+
+**空白板**可用 `firmware-merged.bin` 从 `0x0` 首次烧写。它会覆盖 NVS 和 LittleFS，
+包括原 WiFi、管理员密码、规则和累计统计。两种方式的步骤、校验与手动恢复见[烧写指南](GUIDE.md#5-烧写)。
+
+**自行编译**可执行以下命令。此处只生成应用文件，首次部署还需初始化文件系统。
+
 ```bash
 git clone https://github.com/youkum/esp32s2-mini-epaper-adblock.git
 cd esp32s2-mini-epaper-adblock
 python -m pip install "platformio==6.2.0"
 python -m platformio run -d 3.98/merged-adblock-epd -e s2mini
-
-# 首次部署：COM3 换为你的串口，Linux/macOS 使用实际设备路径
-python -m platformio run -d 3.98/merged-adblock-epd -e s2mini -t upload --upload-port COM3
-python -m platformio run -d 3.98/merged-adblock-epd -e s2mini -t uploadfs --upload-port COM3
 ```
-
-项目固定 `espressif32@6.12.0`，避免自动升级到 Arduino-ESP32 3.x。
-**`uploadfs` 会覆盖整个文件系统，包括已有 WiFi、密码、自定义规则和累计统计。**
-已有设备升级通常只上传应用程序，或在 Web 控制台上传 `firmware.bin`；
-Web OTA 不能上传 `firmware-merged.bin`。合成镜像路径见 [指南](GUIDE.md#13-构建合成发行镜像)。
 
 以 **115200** 波特率打开串口控制台读取管理员密码（每次启动都会打印）。
 然后浏览器访问 `http://adblock.local/`（或面板上显示的 IP），
@@ -109,19 +108,22 @@ Web OTA 不能上传 `firmware-merged.bin`。合成镜像路径见 [指南](GUID
 
 ## 下载 / 发行版
 
-**最新正式版：[v1.3.1](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/tag/v1.3.1)**。
-包含 v1.3.0 的正确性与非阻塞优化，并保留实机验证过的面板阶段日志。
-2026-11-23 用户确认当前设备测试没有问题，见[更新说明](docs/releases/v1.3.1.md)和
-[实机记录](docs/HARDWARE-TEST-2026-11-21.md)。未逐项记录的压力与故障场景仍列在
-[验收清单](docs/HARDWARE-TEST-CHECKLIST.md)，便于后续回归。
+### v1.3.2 候选版 · 2026-12-29
 
-**v1.3.2 性能优化候选版正在 master 上等待实机验收，尚未创建 tag 或发行附件。**
-候选改动、构建数据和剩余测试项见[候选版说明](docs/releases/v1.3.2.md)；
-下面的下载入口仍指向已发布的 v1.3.1。
-预编译的**合成固件镜像**（`firmware-merged.bin`，从偏移 `0x0` 烧写）附在
-[**Releases**](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases)
-页面。合成镜像打包了 bootloader + partition table + 应用程序 + LittleFS
-（含 blocklist），所以一个文件就能得到一台真正能拦截的设备。
+从 [GitHub Actions](https://github.com/youkum/esp32s2-mini-epaper-adblock/actions/workflows/firmware.yml)
+选择对应提交的成功运行，登录后下载 `s2mini-test-firmware`。解压后先看 `BUILD.txt`，
+按同包 `SHA256SUMS.txt` 核对文件。构建附件有保留期限，过期后可按[指南第 13 节](GUIDE.md#13-构建合成发行镜像)重建。
+**本版待真机验证，未替代正式发行版。**
+
+- DNS 重复查询复用 128 槽主表缓存。主机模拟连续查询 100 次 `doubleclick.net`，主表读取调用由 1,700 次降到 17 次。实际网络延迟仍需上板测量。
+- 同一工具链下，静态 RAM 从 97,948 降至 95,644 字节，应用镜像从 1,032,368 降至 1,031,712 字节。分区、GPIO 和 CADB v1 格式保持兼容。
+- 挂载失败时保留文件系统，写入失败保留旧配置。新增 DNS 绑定、查表和读取错误指标，改进自动更新调度、跨日统计和面板故障后的补刷。
+
+参阅[本版变更与校验值](docs/releases/v1.3.2.md)、[构建验证](docs/BUILD-VERIFICATION.md)及[真机验收清单](docs/HARDWARE-TEST-CHECKLIST.md)。
+
+### 正式版 [v1.3.1](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/tag/v1.3.1)
+
+以下为正式版附件。2026-11-23 的设备反馈见[历史更新说明](docs/releases/v1.3.1.md)和[实机记录](docs/HARDWARE-TEST-2026-11-21.md)。
 
 - **首次部署 / 重新初始化**：下载 `firmware-merged.bin`，从 `0x0` 烧写，会覆盖已有配置。
 - **已有设备 Web OTA**：下载 `firmware.bin`，在控制台上传应用程序。

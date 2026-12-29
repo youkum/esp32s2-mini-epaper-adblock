@@ -5,8 +5,8 @@
 **ESP32-S2 mini 四色电子纸 DNS 广告拦截器**固件从零到跑通的完整步骤：
 构建、烧写、配置与故障排查。
 
-如果只想要最短路径，见 [README](README.md#快速开始)。本文是长版本：
-每一部分是什么、为什么这样设计，以及出问题时该怎么办。
+**已有固件文件**可从[第 5 节](#5-烧写)开始，按板型和升级方式选文件，再按[真机验收清单](docs/HARDWARE-TEST-CHECKLIST.md)记录结果。
+自行编译从第 3 节开始。候选版与历史正式版的下载入口见[项目首页](README.md#下载--发行版)。
 
 > **阅读约定**：本文为中文说明，但**信号名、GPIO 编号、接口名、命令、路径、
 > 标识符等技术术语一律保留英文原文**，以免翻译造成歧义。例如 `EPD DC`
@@ -135,7 +135,8 @@ python -m platformio run -d 3.98/merged-adblock-epd -e s2mini
 ```
 
 成功构建以 `[SUCCESS]` 结尾。实际大小与版本见[构建验证记录](docs/BUILD-VERIFICATION.md)。
-文件位于 `3.98/merged-adblock-epd/.pio/build/s2mini/`：
+默认文件位于 `3.98/merged-adblock-epd/.pio/build/s2mini/`。如设置了 `PLATFORMIO_BUILD_DIR`，
+则改用该目录下的 `s2mini/`，应用构建、`buildfs` 和合成步骤要沿用同一环境。
 
 | 文件 | 用途 |
 |---|---|
@@ -152,7 +153,42 @@ python -m platformio run -d 3.98/merged-adblock-epd -e s2mini
 
 ## 5. 烧写
 
-### 方式 A — 首次部署（app + 文件系统）
+### 选择镜像并核对文件
+
+适用板型为 ESP32-S2 mini（4 MB Flash、2 MB PSRAM）。本项目的两个 OTA 分区分别从
+`0x10000` 和 `0x130000` 开始，各为 `0x120000` 字节。LittleFS 从 `0x250000` 开始。
+已有设备先确认正在使用[同一分区布局](3.98/merged-adblock-epd/partitions.csv)，保留原版应用和配置备份。
+
+| 使用场景 | 文件 | 写入方式和影响 |
+|---|---|---|
+| 升级已有设备，保留配置 | `firmware.bin` | 控制台「设备」卡片的 Web OTA，保留 NVS 和 LittleFS |
+| 首次部署或明确需要重置 | `firmware-merged.bin` | 串口从 `0x0` 写入，覆盖 NVS、应用和 LittleFS |
+| 单独初始化文件系统 | `littlefs.bin` | 覆盖 LittleFS 内的密码、规则和统计，普通升级用不到 |
+| 仅更换黑名单 | `blocklist.bin` | 控制台「规则更新」卡片，保留其余配置 |
+
+**Web OTA 只能选 `firmware.bin`。** 下载 Actions 的 `s2mini-test-firmware` 后解压，确认 `BUILD.txt`
+中的提交与所选构建相符。在解压目录核对所选文件的 SHA-256 与**同包** `SHA256SUMS.txt` 对应行，
+忽略字母大小写。不同构建之间不要混用摘要。有任何不符就停止刷写并重新获取文件。
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\firmware.bin
+```
+
+Linux 可执行 `sha256sum firmware.bin`，macOS 可执行 `shasum -a 256 firmware.bin`。
+首次部署时把文件名改为 `firmware-merged.bin`。自行构建时请使用实际产物路径，并保存对应摘要。
+
+### 已有设备通过 Web OTA 升级
+
+1. 先让一台测试终端使用设备 DNS，保留原来的 DNS 设置以便恢复。记录当前 WiFi、规则数、封禁、累计值和自定义规则。
+2. 保持稳定供电，在可信局域网打开 `http://adblock.local/` 或设备 IP，用管理员账号登录。等待在途规则更新结束。
+3. 在「设备」中选中 `firmware.bin`，粘贴对应的 64 位十六进制摘要，点击「升级固件」。等待成功提示和设备重启，期间不要断电。
+4. 重新登录，核对原密码、配置、累计统计和规则。检查「DNS 服务」已就绪、文件系统有剩余空间，再用[第 8 节](#8-把客户端指向它)的查询确认拦截和放行，最后手动刷新面板。
+
+**遇到异常时**，先让终端恢复原 DNS。上传报错时检查文件、摘要及 OTA 容量。网页断线时先确认设备是否已重启，避免重复写入。
+如果新版能进入控制台，可用同样步骤上传保存的旧版兼容应用。无法进入控制台时，按本节的 BOOT 操作进入下载模式，
+在原版源码目录中仅执行下方 `upload` 命令。不要执行 `uploadfs` 或写合成镜像。固件没有自动回滚，回退应用也不会恢复已覆盖的配置。
+
+### 方式 A — 从源码首次部署（应用和文件系统）
 
 ```bash
 python -m platformio device list
@@ -165,14 +201,14 @@ python -m platformio run -d 3.98/merged-adblock-epd -e s2mini -t uploadfs --uplo
 封禁和累计统计。**日常升级只执行 `upload`，或通过 Web OTA 上传 `firmware.bin`。**
 若分区表发生变化，应按首次部署处理；升级前记录必要配置。
 
-### 方式 B — 合成单个镜像，从 0x0 烧写
+### 方式 B — 使用已校验的合成镜像首次部署
+
+仅在空白板或已经备份并决定重新初始化时使用。进入解压后存放 `firmware-merged.bin` 的目录，
+将 `COM3` 替换为设备的实际端口。自行合成请先完成[第 13 节](#13-构建合成发行镜像)，再进入固件工程目录。
 
 ```bash
-python -m platformio run -d 3.98/merged-adblock-epd -e s2mini
-python -m platformio run -d 3.98/merged-adblock-epd -e s2mini -t buildfs
-python 3.98/merged-adblock-epd/tools/make_release.py
 python -m pip install "esptool==4.9.0"
-python -m esptool --chip esp32s2 --port COM3 write_flash 0x0 3.98/merged-adblock-epd/firmware-merged.bin
+python -m esptool --chip esp32s2 --port COM3 write_flash 0x0 firmware-merged.bin
 ```
 
 合成镜像会以填充字节覆盖 NVS 区域，并以打包内容覆盖 LittleFS：原有 WiFi、密码和
@@ -217,12 +253,13 @@ python -m platformio device monitor --port COM3 --baud 115200 --dtr 1 --rts 1
 ## 6. 首次启动：读取密码
 
 以 **115200** 波特率打开串口控制台。每次启动设备都会打印管理员凭据。
-以下是旧版日志示例，不是 v1.3.0 实测；新驱动在帧完成或故障时打印状态：
+下方为历史串口输出节选，密码已隐藏。本版用 `[FS] storage` 显示容量。若看到 `[FS] 挂载失败`，
+先保留分区并核对布局。默认列表正常加载时，检查 `[BL] selftest` 是否为 4/4 和 3/3。使用自定义列表时结果可能不同。
 
 ```
 AdBlock EPD booting (reset=3 heap=144544 psram=2095103)
 [FS] mounted total=1703936 used=659456 heap=142100
-[AUTH] created admin account: user admin password Xy3kQp9RmN
+[AUTH] created admin account: user admin password <已隐藏>
 [BL] 103366 domains, bloom 128 KB
 [BL] selftest 4/4 blocked, 3/3 clean
 [BOOT] blocklist/persistence loaded, painting boot screen
@@ -231,9 +268,9 @@ AdBlock EPD booting (reset=3 heap=144544 psram=2095103)
 [HB] up 23s ip 192.168.10.190 wl 3 boot 3 dom 103366 bl 128KB q 0 blk 0/0 top - 0 heap 86016 ps 1948939
 ```
 
-* `[AUTH] created ...` → 全新设备，已生成新密码。
-* `[AUTH] admin account: ...` → 已有密码，重新打印。
-* `[HB]` 每 5 s 重复一次：uptime、IP、域名数、blocked/total、Top 域名、
+* 本版 `[AUTH] 已创建管理员` 表示新生成的密码。若另有「凭据保存失败」，本次密码只在当前启动有效。
+* 本版 `[AUTH] 管理员用户名 admin` 表示已读到原密码。勿分享含密码的原始串口记录。
+* `[HB]` 每 5 s 重复一次：运行时间、IP、域名数、`q`（累计查询）、`blk`（累计拦截 / 今日拦截）、Top 域名、
   free heap 与 PSRAM。若出现 `ip offline`，说明它还没上网。
 
 **把密码记下来。** 它是 Web 控制台的登录凭据（`admin` / 该密码）。密码每次
@@ -334,6 +371,11 @@ nslookup doubleclick.net 192.168.10.190
 | 网络 | 修改 WiFi、主 / 备 DNS 上游 IPv4 |
 | 管理员密码 | 修改 `admin` 密码 |
 
+「设备」中有两种缓存。**主表缓存命中 / 查表**记录复用黑名单结果的次数与实际二分查找次数。
+**DNS 缓存命中 / 未命中**记录上游应答缓存。重复请求被拦截的域名时，观察前者。
+若「主表读取错误」持续增加，先检查文件系统状态和列表完整性。若 WiFi 已连接但「DNS 服务」未就绪，
+观察「DNS 绑定失败」是否递增。固件会在绑定失败 3 秒后重试。
+
 **认证模型。** Web 控制台使用 Basic Auth（`admin` + 密码），页面每 5 s 拉取
 `/stats`；同一页面不会并发叠加请求，标签页隐藏时暂停轮询。所有受保护的写接口还检查 CSRF `token`（128 bit，旧短 token 自动迁移）。
 固件 / 列表上传在 `START` 阶段就检查 URL 中的 token 或 `X-CSRF-Token`，
@@ -351,7 +393,7 @@ nslookup doubleclick.net 192.168.10.190
 当前实机记录中，阶段日志版本的面板刷新约 15.35 s，整帧约 17.1 s；
 2026-11-23 用户确认刷新及当前测试正常，详见[实机记录](docs/HARDWARE-TEST-2026-11-21.md)。
 阶段 BUSY 超时为 45 s、单次尝试整帧上限 120 s，失败退避 2 s 后最多再试两次；
-故障后保留错误信息，等待下次手动 / 周期请求。单个分带绘图、行发送和 flash 擦写
+最终失败后保留故障记录，即使数据未变，下一个 3 分钟检查周期仍可补刷。单个分带绘图、行发送和 flash 擦写
 仍有有限同步开销（见 [架构说明](#17-架构说明)）。
 
 v1.3.1 保留 `[EPD-DIAG]` 阶段日志，只在状态切换时输出前后编号、上一阶段历时、
@@ -555,7 +597,7 @@ python 3.98/merged-adblock-epd/tools/make_release.py
 （`CONFIG_LWIP_UDP_RECVMBOX_SIZE = 6`，编译进预制的 `liblwip.a`）。把查询间隔
 拉开到 10 ms 的历史测试几乎可全部收回。完整推理
 与「为何 `parsePacket()` 排空循环无济于事」见
-[`AGENTS.md`](3.98/merged-adblock-epd/AGENTS.md) 的 "burst ceiling" 条目。
+[`AGENTS.md`](3.98/merged-adblock-epd/AGENTS.md) 的 UDP 突发上限说明。
 
 **主循环。** BOOT 键去抖与长按检测不等待按键释放；短按遇到面板忙时排队，
 长按进入配网门户仍会断开当前 STA。仪表盘的 Top 10 每帧选取一次，不再为全部
@@ -579,7 +621,9 @@ python 3.98/merged-adblock-epd/tools/make_release.py
 | `[HB] ... ip offline` | 没上网。连 `AdBlock-Setup` 配置 WiFi，或按住 BOOT 3 s 重开 portal。 |
 | 画面空白 / 陈旧，`refresh=` 只有几毫秒 | 面板更新未被接受。检查接线（尤其 BUSY 在 GPIO 4）与供电。 |
 | 画面被撕裂 / 镜像 | band-window 或旋转变换被破坏。只能通过 `drawTextColor()` / `fillRectColor()` 绘制，且每行的 window 必须由其**数据行**推导——见 `AGENTS.md`。 |
-| 面板似乎一直不更新 | 四色全刷要 ~15 s 且会闪烁；给它时间。 |
+| 面板似乎一直不更新 | 先看是否数据不变而跳过全刷。点「立即刷新屏幕」，观察面板状态、错误和故障次数。正常全刷历史耗时约 15 秒。 |
+| WiFi 已连接但 DNS 未就绪 | 查看绑定失败次数，约 3 秒后复查。仍失败先恢复客户端原 DNS，再保留串口日志。 |
+| 文件系统挂载失败 | 本版不会自动格式化。先保留原分区，核对分区表和 LittleFS 完整性。已有设备不要直接执行 `uploadfs`。 |
 | `pio` 下载卡住 | 检查网络后重试；依赖下载量较大。高级缓存下载工具需要完整参数，见第 14 节。 |
 | 重新烧写后控制台 401 | 合成镜像没有 `/auth.cfg`，已生成新密码——读串口日志。 |
 | 整个网络失去 DNS | 检查设备电源、WiFi 和地址保留；可临时切回公共 DNS 恢复网络，但这期间拦截会被绕过。 |
@@ -613,10 +657,8 @@ python 3.98/merged-adblock-epd/tools/make_release.py
 
 ## 18. v1.3.2 部署与回归检查
 
-当前 `master` 是 **v1.3.2 性能优化候选版，尚未创建 tag 或发行附件**；v1.3.1 仍是
-Latest。候选版说明见[更新说明](docs/releases/v1.3.2.md)。已有设备建议只升级
-应用 `firmware.bin`，保留 LittleFS / NVS，不运行 `uploadfs`；候选版尚未发布时先从
-源码构建。上传时可填写对应 `firmware.bin` 的 SHA-256；即使未填写摘要，也必须通过
+2026-12-29 的 v1.3.2 仍待真机验收，正式版为 v1.3.1。参见[候选版说明](docs/releases/v1.3.2.md)与[刷写步骤](#5-烧写)。
+上传时可填写对应 `firmware.bin` 的 SHA-256；即使未填写摘要，也必须通过
 完整长度、ESP32-S2 头部和 ESP-IDF 应用镜像校验才激活。OTA 失败不重启；成功响应后
 延后重启。未启用未认证的 ArduinoOTA 服务，升级入口为 Web 或串口。
 升级中不要断电；镜像校验不是签名或防降级机制。
@@ -649,7 +691,7 @@ C++ 测试编译固件共享算法与真实面板驱动，以模拟 GPIO / 时�
 不是另一份 Python 实现。测试不覆盖真实电气时序、无线网络 / TLS 握手及掉电行为。
 2026-11-21 起已完成完整烧写、启动自检、密码持久化及屏幕目视检查；阶段日志版本
 经过应用升级和软件复位，两轮各完成两帧正常刷新。2026-11-23 用户确认当前设备
-测试没有问题，见[本次实机记录](docs/HARDWARE-TEST-2026-11-21.md)。v1.3.2 的源码与构建验证
+测试没有问题，见[历史实机记录](docs/HARDWARE-TEST-2026-11-21.md)。v1.3.2 的源码与构建验证
 已完成，但屏幕空闲刷新、统计保存、上传并发和长跑仍需按
 [实机验收清单](docs/HARDWARE-TEST-CHECKLIST.md)继续验证。
 
