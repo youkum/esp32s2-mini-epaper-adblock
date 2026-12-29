@@ -1,5 +1,7 @@
 #include "tracker.h"
-#include <LittleFS.h>
+#include "atomic_file.h"
+#include <sys/time.h>
+#include <stdlib.h>
 #include <time.h>
 
 // ── 存储 ────────────────────────────────────────────────────
@@ -9,62 +11,80 @@ static TrackerSavePolicy savePolicy;
 static const uint32_t TOTALS_SAVE_INTERVAL_MS = 600000UL;
 
 static uint32_t histBlocked[HIST_SLOTS];
-static uint32_t histTotal[HIST_SLOTS];
 
-static uint32_t todayBlocked = 0, todayTotal = 0;
-static uint32_t allBlocked   = 0, allTotal   = 0;
+static uint32_t todayBlocked = 0, todayAllowed = 0;
+static uint32_t allBlocked   = 0, allAllowed   = 0;
 
 static const char* TOTALS_PATH = "/totals.cfg";
 
 // ── 初始化 / 持久化 ─────────────────────────────────────────
 void trackerInit() {
   savePolicy.start(millis());
-  top.clear();
-  for (int i = 0; i < HIST_SLOTS; i++) { histBlocked[i] = 0; histTotal[i] = 0; }
-  todayBlocked = todayTotal = 0;
+  localClock=ClockCache{};
+  allBlocked=allAllowed=0;
+  trackerRollDay();
 }
 
+// 兼容旧版 CRLF 与 LF，第二行历来是放行数。拒绝残缺、负数和溢出。
+static bool readCount(File& f,uint32_t& out) {
+  uint32_t n=0;unsigned digits=0;
+  int c=f.read();
+  while(c>='0' && c<='9') {
+    uint32_t digit=uint32_t(c-'0');
+    if(++digits>10 || n>(UINT32_MAX-digit)/10)return false;
+    n=n*10+digit;c=f.read();
+  }
+  if(c=='\r')c=f.read();
+  if(!digits || c!='\n')return false;
+  out=n;return true;
+}
 void trackerLoad() {
-  File f = LittleFS.open(TOTALS_PATH, "r");
-  if (!f) return;
-  String b = f.readStringUntil('\n'); b.trim();
-  String t = f.readStringUntil('\n'); t.trim();
-  if (b.length()) allBlocked = (uint32_t)b.toInt();
-  if (t.length()) allTotal   = (uint32_t)t.toInt();
+  File f=LittleFS.open(TOTALS_PATH,"r");
+  if(!f)return;
+  uint32_t blocked,allowed;
+  if(readCount(f,blocked) && readCount(f,allowed) && !f.available()) {
+    allBlocked=blocked;allAllowed=allowed;
+  }
   f.close();
 }
 
-void trackerSave(bool force) {
-  const uint32_t now = millis();
-  if (!force && !savePolicy.due(now, TOTALS_SAVE_INTERVAL_MS)) return;
-  File f = LittleFS.open("/totals.tmp", "w");
-  bool ok = f && f.println(String(allBlocked)) && f.println(String(allTotal));
-  if (f) { f.flush(); f.close(); }
-  ok = ok && LittleFS.rename("/totals.tmp", TOTALS_PATH);
-  if (!ok) { LittleFS.remove("/totals.tmp"); savePolicy.markAttempt(now); return; }
-  savePolicy.markSaved(now);
+bool trackerSave(bool force) {
+  const uint32_t now=millis();
+  if(!force && !savePolicy.due(now,TOTALS_SAVE_INTERVAL_MS))return true;
+  char data[26];
+  int n=snprintf(data,sizeof(data),"%lu\r\n%lu\r\n",(unsigned long)allBlocked,(unsigned long)allAllowed);
+  bool ok=n>0 && size_t(n)<sizeof(data) && replaceFile(TOTALS_PATH,"/totals.tmp",size_t(n),[&](File& f){
+    return f.write(reinterpret_cast<const uint8_t*>(data),size_t(n))==size_t(n);
+  });
+  if(ok)savePolicy.markSaved(now);
+  else savePolicy.markAttempt(now);
+  return ok;
 }
 
 // ── 日切换 ──────────────────────────────────────────────────
 void trackerRollDay() {
-  todayBlocked = todayTotal = 0;
+  todayBlocked = todayAllowed = 0;
   top.clear();
-  for (int i = 0; i < HIST_SLOTS; i++) { histBlocked[i] = 0; histTotal[i] = 0; }
+  memset(histBlocked,0,sizeof(histBlocked));
 }
 
 // 本地时间与跨日判断每分钟最多执行一次；DNS 热路径只读缓存。
 void trackerServiceClock(uint32_t nowMs) {
-  if (!localClock.due(nowMs, 60000UL)) return;
-  time_t now = time(nullptr);
+  if (!localClock.due(nowMs)) return;
+  struct timeval tv{};
+  gettimeofday(&tv,nullptr);
+  time_t now=tv.tv_sec;
   struct tm value;
   if (now <= 1700000000 || !localtime_r(&now, &value)) {
-    localClock.set(nowMs, 0, -1, -1);
+    localClock.set(nowMs, 0, localClock.dateKey(), -1, 1000);
     return;
   }
-  const int previous = localClock.synced() ? localClock.dateKey() : -1;
+  const int previous=localClock.dateKey();
   const int dateKey = (value.tm_year + 1900) * 1000 + value.tm_yday;
-  localClock.set(nowMs, now, dateKey, value.tm_hour);
-  if (previous >= 0 && previous != dateKey) trackerRollDay();
+  // 按墙钟对齐下一个整分，避免启动相位造成跨日漏计。
+  uint32_t next=(60-value.tm_sec%60)*1000UL-uint32_t(tv.tv_usec/1000);
+  localClock.set(nowMs, now, dateKey, value.tm_hour, next);
+  if (previous > 0 && previous != dateKey) trackerRollDay();
 }
 // ── 记录 ────────────────────────────────────────────────────
 // 每个 DNS 查询都会执行到这里，因此必须保持无内存分配且有
@@ -72,11 +92,10 @@ void trackerServiceClock(uint32_t nowMs) {
 // 不用 malloc。
 void trackerRecord(const char* domain, bool blocked) {
   savePolicy.markDirty();
-  if (blocked) { todayBlocked++; allBlocked++; } else { todayTotal++; allTotal++; }
+  if (blocked) { todayBlocked++; allBlocked++; } else { todayAllowed++; allAllowed++; }
 
   int hour = localClock.hour();
   if (hour >= 0 && hour < HIST_SLOTS) {
-    histTotal[hour]++;
     if (blocked) histBlocked[hour]++;
   }
 
@@ -91,12 +110,11 @@ void trackerGetTop(TopEntry* out, int n) {
 }
 
 uint32_t trackerHourBlocked(int h) { return (h >= 0 && h < HIST_SLOTS) ? histBlocked[h] : 0; }
-uint32_t trackerHourTotal(int h)   { return (h >= 0 && h < HIST_SLOTS) ? histTotal[h]   : 0; }
 
 uint32_t trackerTodayBlocked()  { return todayBlocked; }
-uint32_t trackerTodayTotal()    { return todayTotal; }
+uint32_t trackerTodayAllowed()    { return todayAllowed; }
 uint32_t trackerAllTimeBlocked(){ return allBlocked; }
-uint32_t trackerAllTimeTotal()  { return allTotal; }
+uint32_t trackerAllTimeAllowed()  { return allAllowed; }
 
 uint32_t trackerPeakHour() {
   uint32_t peak = 0;

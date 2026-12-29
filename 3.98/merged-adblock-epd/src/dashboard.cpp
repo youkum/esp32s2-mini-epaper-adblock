@@ -28,10 +28,10 @@ static void paintBand(int rBase, int rows, uint8_t* buf) {
 }
 
 // 只提交帧；数据快照在整个分带发送及有限重试期间保持不变。
-static void flushScreen() { epdSendFrame(paintBand); }
+static bool flushScreen() { return epdSendFrame(paintBand); }
 struct FrameStats {
   uint32_t blocked, allowed, allBlocked, uptime, peak, hours[HIST_SLOTS];
-  time_t now;
+  char updated[24];
   char ip[20];
 };
 static FrameStats snapshot;
@@ -134,15 +134,18 @@ static void drawToday() {
   sectionTitle(COL_L_X, SECTION_Y, "今日拦截");
 
   fmtGrouped(snapshot.blocked, buf, sizeof(buf));
-  drawTextColor(buf, COL_L_X, 102, 8, COLOR_BLACK);
+  int scale=8;
+  while (scale>1 && textWidth(strlen(buf),scale)>COL_L_W) --scale;
+  drawTextColor(buf, COL_L_X, 102+(8-scale)*7/2, scale, COLOR_BLACK);
 
   hRule(COL_L_X, RULE_TOP_Y, COL_L_W);
 
-  uint32_t tot = snapshot.blocked + snapshot.allowed;
+  uint64_t tot = uint64_t(snapshot.blocked) + snapshot.allowed;
 
   drawTextColor("查询总数", COL_L_X, 190, 2, COLOR_BLACK);
-  snprintf(buf, sizeof(buf), "%lu", (unsigned long)tot);
-  textRight(buf, COL_L_X + COL_L_W, 196, 3, COLOR_BLACK);
+  snprintf(buf, sizeof(buf), "%llu", (unsigned long long)tot);
+  const int totalScale = textWidth(strlen(buf),3) <= COL_L_W-4*16*2-16 ? 3 : 2;
+  textRight(buf,COL_L_X+COL_L_W,196+(3-totalScale)*3,totalScale,COLOR_BLACK);
 
   uint32_t rate10 = tot ? (uint32_t)((uint64_t)snapshot.blocked * 1000ULL / tot) : 0;
   drawTextColor("拦截率", COL_L_X, 234, 2, COLOR_BLACK);
@@ -239,16 +242,9 @@ static void drawFooter() {
            (unsigned long)(up / 86400), (unsigned long)((up % 86400) / 3600));
   textCentered(line, FOOTER_Y, 2, COLOR_BLACK);
 
-  time_t now = snapshot.now;
-  if (now > 1700000000) {
-    struct tm tmv; localtime_r(&now, &tmv);
-    snprintf(line, sizeof(line), "更新 %02d:%02d", tmv.tm_hour, tmv.tm_min);
-  } else {
-    snprintf(line, sizeof(line), "更新 --:--");
-  }
-  int x = W - PAD - textWidthUtf8(line, 2);
+  int x = W - PAD - textWidthUtf8(snapshot.updated, 2);
   if (x < 500) x = 500;
-  drawTextColor(line, x, FOOTER_Y, 2, COLOR_BLACK);
+  drawTextColor(snapshot.updated, x, FOOTER_Y, 2, COLOR_BLACK);
 }
 
 // ── 渲染器 ──────────────────────────────────────────────────────────────
@@ -305,17 +301,23 @@ static uint64_t dashboardFingerprint() {
 
 bool dashboardDraw(bool force) {
   if (epdRefreshActive()) return false;
-  snapshot.blocked = trackerTodayBlocked(); snapshot.allowed = trackerTodayTotal();
+  snapshot.blocked = trackerTodayBlocked(); snapshot.allowed = trackerTodayAllowed();
   snapshot.allBlocked = trackerAllTimeBlocked(); snapshot.uptime = deviceUptimeSec();
-  snapshot.peak = trackerPeakHour(); snapshot.now = time(nullptr);
+  snapshot.peak = trackerPeakHour();
   strncpy(snapshot.ip, deviceIpStr(), sizeof(snapshot.ip)-1);
   for (int i=0; i<HIST_SLOTS; ++i) snapshot.hours[i] = trackerHourBlocked(i);
   trackerGetTop(s_top, LIST_ROWS * 2);
   const uint32_t now = millis();
   const uint64_t fingerprint = dashboardFingerprint();
-  if (!refreshPolicy.due(force, now, DASH_IDLE_REFRESH_MS, fingerprint)) return false;
+  // 提交成功不代表画面已到达面板。最终故障后允许下个周期重发原快照的数据。
+  if (!refreshPolicy.due(force || epdRefreshFailed(), now, DASH_IDLE_REFRESH_MS, fingerprint)) return false;
+  time_t epoch=time(nullptr);
+  struct tm tmv;
+  if(epoch>1700000000 && localtime_r(&epoch,&tmv))
+    snprintf(snapshot.updated,sizeof(snapshot.updated),"更新 %02d:%02d",tmv.tm_hour,tmv.tm_min);
+  else strcpy(snapshot.updated,"更新 --:--");
   s_screen = SCREEN_DASHBOARD;
-  flushScreen();
+  if(!flushScreen())return false;
   refreshPolicy.mark(now, fingerprint);
   return true;
 }

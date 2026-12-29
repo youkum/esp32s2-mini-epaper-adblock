@@ -141,6 +141,7 @@ bool epdSendFrame(void (*renderBand)(int, int, uint8_t*)) {
   frameMs = millis(); enter(Phase::ResetWait);
   return true;
 }
+bool epdRefreshFailed() { return phase == Phase::Failed; }
 bool epdRefreshActive() { return phase != Phase::Idle && phase != Phase::Failed; }
 const char* epdStatus() {
   switch (phase) {

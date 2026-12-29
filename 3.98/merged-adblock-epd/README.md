@@ -33,6 +33,9 @@ python -m platformio run -e s2mini -t uploadfs --upload-port COM3
 
 `COM3` 替换为实际端口。已有设备升级只上传应用程序；`uploadfs` 会覆盖
 WiFi、密码、自定义规则、封禁和累计统计。Web OTA 使用 `firmware.bin`。
+挂载 LittleFS 失败时固件保留分区并报告错误，配置无法持久化。
+先核对分区标签、容量及现有数据，确认需要初始化后再写入文件系统。
+使用外部构建目录时，在构建、生成文件系统及合成步骤中保持相同的 `PLATFORMIO_BUILD_DIR`。
 合成镜像会覆盖 NVS 和打包的 LittleFS，适用于首次部署 / 重新初始化：
 
 ```bash
@@ -90,5 +93,5 @@ node tools/check_font.js
 原生测试需 g++ / clang++，或 `--compiler C:/工具路径/zig.exe`。测试显式开启断言，
 不能用 `NDEBUG` 空断言制造通过。新状态、配置及接口见根目录指南第 18 节，
 实机记录和后续回归项目见[验收清单](../../docs/HARDWARE-TEST-CHECKLIST.md)。
-当前源码对应 [v1.3.2 候选版说明](../../docs/releases/v1.3.2.md)；v1.3.1 仍是 Latest，
-候选版完成实机验收后再生成发行附件。
+本地优化基于 [v1.3.2 候选版](../../docs/releases/v1.3.2.md)。本轮数据与验收边界见
+[构建验证记录](../../docs/BUILD-VERIFICATION.md)，公开发行前仍需完成实机验收和许可核对。

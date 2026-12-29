@@ -1,10 +1,15 @@
-#include "bloom_hash.h"
+#include "blocklist_lookup.h"
+#include "dns_io.h"
+#include "json_stream.h"
+#include "update_schedule.h"
 #include "top_counter.h"
 #include "dns_cache.h"
 #include "http_reader.h"
 #include "epd_driver.h"
 #include "tracker.h"
 #include "dashboard.h"
+#include "display.h"
+#include <sys/time.h>
 #include "config.h"
 #include <cassert>
 #include <vector>
@@ -14,6 +19,20 @@
 #include <random>
 static unsigned long fakeNow=0;
 static int pins[50]={};
+uint8_t* colorBuf=nullptr;
+const char* deviceIpStr(){return "192.0.2.1";}
+uint32_t deviceUptimeSec(){return fakeNow/1000;}
+// 以 UTC 代替板上时区，起点为 2026 年最后一天的 23:59:30.500。
+static int sampleTime(timeval* tv,void*){
+  tv->tv_sec=1798761570+(fakeNow+500)/1000;
+  tv->tv_usec=((fakeNow+500)%1000)*1000;return 0;
+}
+static tm* sampleLocal(const time_t* now,tm* value){*value=*gmtime(now);return value;}
+#define gettimeofday sampleTime
+#define localtime_r sampleLocal
+#include "tracker.cpp"
+#undef gettimeofday
+#undef localtime_r
 static int byteBits=0,byteValue=0;
 struct Byte { uint8_t value; bool data; };
 static std::vector<Byte> trace;
@@ -52,15 +71,223 @@ struct MemoryIO {
   void total(uint32_t n){expected=n;}
 };
 static int checks=0;
-static void test(bool v){assert(v);++checks;}
+#define test(condition) do { assert(condition); ++checks; } while(0)
+struct MemoryTable {
+  uint64_t key=0;
+  bool error=false;
+  int reads=0;
+  bool seek(uint32_t offset){return offset==20;}
+  size_t read(uint8_t* p,size_t n){
+    ++reads;
+    if(error)return 0;
+    for(size_t i=0;i<n;++i)p[i]=uint8_t(key>>(8*i));
+    return n;
+  }
+};
+struct Datagram {
+  int size=0;bool partial=false;
+  int parsePacket(){return size;}
+  void flush(){size=0;}
+  int read(uint8_t*,size_t n){int got=int(n)-int(partial);size-=got;return got;}
+};
+static void testLookup(){
+  BlocklistIndex index; MemoryTable file;
+  index.numHashes=1;index.hashTableOffset=20;
+  const char* name="ads.example.com";
+  file.key=fnv40(name,strlen(name));
+  auto blocked=[&](){return index.isBlocked(file,name,strlen(name),nullptr,0);};
+  for(int i=0;i<100;++i)test(blocked());
+  test(file.reads==1 && index.cache.hits==99);
+  index.cache.clear();file.key=1;
+  test(!blocked());int count=file.reads;test(!blocked() && file.reads==count);
+  index.cache.clear();file.key=fnv40(name,strlen(name));file.error=true;
+  test(!blocked());file.error=false;test(blocked());
+  uint8_t bits=0;index.bloomFilter=&bits;index.bloomBits=8;index.bloomK=1;
+  test(!blocked());
+  uint64_t custom=fnv40("example.com",11);
+  test(index.isBlocked(file,name,strlen(name),&custom,1));
+  bits=255;test(blocked());
+  Datagram udp;uint8_t bytes[16];udp.size=17;
+  test(readDnsDatagram(udp,bytes,16)==-1 && !udp.size);
+  udp.size=16;test(readDnsDatagram(udp,bytes,16)==16 && !udp.size);
+  udp.partial=true;udp.size=12;test(readDnsDatagram(udp,bytes,16)==-1 && !udp.size);
+  test(readDnsDatagram(udp,bytes,16)==0);
+}
+struct MockSocket {
+  bool fail=false,ready=false;
+  bool begin(int=0){ready=!fail;return ready;}
+  operator bool()const{return ready;}
+  void stop(){ready=false;}
+  void end(){stop();}
+  void setNoDelay(bool){}
+};
+static void testDevice(){
+  for(int i=0;i<4;++i){
+    MockSocket s[4];s[i].fail=true;
+    test(!startDnsSockets(s[0],s[1],s[2],s[3],53));
+    test(!s[0] && !s[1] && !s[2] && !s[3]);
+    s[i].fail=false;test(startDnsSockets(s[0],s[1],s[2],s[3],53));
+  }
+  fakeNow=0;trackerInit();
+  auto& stored=LittleFS.files["/totals.cfg"];
+  stored="4294967296\n12\n";trackerLoad();test(trackerAllTimeAllowed()==0);
+  stored="100\r\n300\r\n";trackerLoad();test(trackerAllTimeAllowed()==300);
+  trackerServiceClock(0);trackerRecord("before.example",true);test(trackerHourBlocked(23)==1);
+  fakeNow=29499;trackerServiceClock(fakeNow);test(trackerTodayBlocked()==1);
+  fakeNow=29500;trackerServiceClock(fakeNow);trackerRecord("after.example",true);
+  test(trackerHourBlocked(23)==0 && trackerHourBlocked(0)==1);
+  test(trackerTodayBlocked()==1 && trackerAllTimeBlocked()==102);
+  for(int mode=0;mode<3;++mode){
+    LittleFS.limit=mode==0?1:SIZE_MAX;LittleFS.truncate=mode==1;LittleFS.failRename=mode==2;
+    test(!trackerSave(true));test(stored=="100\r\n300\r\n");
+    test(!LittleFS.files.count("/totals.tmp"));
+  }
+  LittleFS.failRename=false;test(trackerSave(true));test(stored=="102\r\n300\r\n");
+  trackerInit();trackerLoad();test(trackerAllTimeBlocked()==102 && trackerTodayBlocked()==0);
+  // 将分带填充结果与逐像素参考实现比较，覆盖跨分带和两端裁剪。
+  uint8_t actual[BAND_BUF_LEN],ref[BAND_BUF_LEN];std::mt19937 gen(45);
+  for(int base=0;base<H;base+=EPD_CHUNK_ROWS){
+    int rows=std::min(EPD_CHUNK_ROWS,H-base);
+    canvasBindBand(actual,base,rows);memset(ref,0x55,sizeof(ref));
+    for(int i=0;i<100;++i){
+      int x=int(gen()%(W+100))-50,y=int(gen()%(H+100))-50,w=gen()%400,h=gen()%150,c=gen()%4;
+      fillRectColor(x,y,w,h,c);
+      for(int dy=std::max(y,H-base-rows);dy<std::min(y+h,H-base);++dy)
+        for(int dx=std::max(x,0);dx<std::min(x+w,W);++dx){
+          int at=(H-1-dy-base)*BAND_ROW_BYTES+(W-1-dx)/4,shift=2*(dx%4);
+          ref[at]=uint8_t((ref[at]&~(3<<shift))|(c<<shift));
+        }
+      test(!memcmp(actual,ref,rows*BAND_ROW_BYTES));
+    }
+  }
+  fakeNow=0;pins[PIN_EPD_BUSY]=LOW;test(dashboardDraw(true));
+  while(epdRefreshActive() && fakeNow<180000){epdServiceRefresh();fakeNow+=100;}
+  test(epdRefreshFailed());fakeNow=180000;test(dashboardDraw(false));
+  while(epdRefreshActive() && fakeNow<250000){
+    pins[PIN_EPD_BUSY]=std::string(epdStatus())=="面板刷新" && pins[PIN_EPD_BUSY]==HIGH?LOW:HIGH;
+    epdServiceRefresh();fakeNow+=10;
+  }
+  test(!epdRefreshActive() && !epdRefreshFailed());test(!dashboardDraw(false));
+}
+struct JsonSink {
+  std::string body;
+  int ends=0;
+  void sendContent(const char* data,size_t n) {
+    assert(n<=1024 && !ends);
+    body.append(data,n);
+    if(!n) ++ends;
+  }
+};
+static void testStorageAndStats(){
+  const char* file="/custom.txt";
+  const char* temp="/custom.txt.tmp";
+  auto& stored=LittleFS.files[file];
+  stored="old.example\n";
+  std::string rows[200],expected;
+  for(auto& row:rows) { row=std::string(253,'x');expected+=row+"\n"; }
+  LittleFS.limit=100;
+  test(!replaceLines(file,temp,rows,200));
+  test(stored=="old.example\n" && !LittleFS.files.count(temp));
+  LittleFS.limit=SIZE_MAX;
+  test(replaceLines(file,temp,rows,200) && stored==expected);
+  rows[0]="first.example";rows[1]="last.example";
+  test(replaceLines(file,temp,rows,2,0) && stored=="last.example\n");
+  test(replaceLines(file,temp,rows,1,0) && stored.empty());
+  JsonSink sink;
+  JsonStream<JsonSink> json(sink);
+  json.raw("{\"a\":");json.quoted("中\"\\\n\t");json.number("n",UINT32_MAX);
+  json.flag("on",true);json.raw(",\"custom\":[");
+  expected="{\"a\":\"中\\\"\\\\\\u000a\\u0009\",\"n\":4294967295,\"on\":true,\"custom\":[";
+  for(int i=0;i<200;++i){
+    if(i){json.raw(",");expected+=",";}
+    json.quoted(rows[i].c_str());expected+="\""+rows[i]+"\"";
+  }
+  json.raw("]}");json.finish();
+  test(sink.body==expected+"]}" && sink.ends==1);
+  JsonSink exact;JsonStream<JsonSink> full(exact);
+  full.raw(std::string(1024,'x').c_str());full.finish();
+  test(exact.body.size()==1024 && exact.ends==1);
+}
+static void testUpdateSchedule(){
+  UpdateSchedule schedule;
+  uint32_t start=UINT32_MAX-3700000;
+  schedule.reset(start);
+  uint32_t now=start+3600000;
+  test(!schedule.due(now,0,0));
+  test(!schedule.due(now-1,1,start));
+  test(schedule.due(now,1,now-3000));
+  test(!schedule.due(now,1,now-2999));
+  for(int i=0;i<300;i++,now+=1000) test(!schedule.due(now,1,now));
+  test(schedule.due(now,1,now));
+  schedule.attempted(now,false);
+  test(!schedule.due(now+59999,1,now));
+  test(schedule.due(now+60000,1,now+60000));
+  schedule.attempted(now,true);
+  test(!schedule.due(now+60000,1,now));
+  test(schedule.due(now+2592000000U,720,now));
+  schedule.attempted(UINT32_MAX-100,false);
+  test(!schedule.due(59898,1,0) && schedule.due(59899,1,0));
+}
+struct ListFile {
+  std::vector<uint8_t> bytes;
+  size_t at=0,reads=0;
+  explicit operator bool() const {return !bytes.empty();}
+  size_t size() const {return bytes.size();}
+  bool seek(size_t pos){at=pos;return at<=size();}
+  size_t read(uint8_t* out,size_t n){
+    if(at>size() || n>size()-at)return 0;
+    ++reads;memcpy(out,bytes.data()+at,n);at+=n;return n;
+  }
+};
+// 直接使用仓库二进制表和固件读取器，统计主表读取调用，不计入头部和 Bloom 装载。
+static void testRealList(){
+  ListFile f;
+  FILE* in=fopen("data/blocklist.bin","rb");test(in);
+  test(!fseek(in,0,SEEK_END));long size=ftell(in);test(size>20);
+  rewind(in);f.bytes.resize(size_t(size));
+  test(fread(f.bytes.data(),1,f.size(),in)==f.size());fclose(in);
+  BlocklistIndex idx;
+  auto header=[&](){ f.seek(0);return readBlocklistHeader(f,idx.numHashes,idx.bloomBits,idx.bloomK); };
+  test(header());f.bytes.push_back(0);test(!header());f.bytes.pop_back();
+  f.bytes[0]^=1;test(!header());f.bytes[0]^=1;test(header());
+  idx.hashTableOffset=BL_HEADER_SIZE+(idx.bloomBits+7)/8;
+  idx.bloomFilter=f.bytes.data()+BL_HEADER_SIZE;
+  std::vector<uint64_t> keys;
+  for(size_t at=idx.hashTableOffset;at<f.size();at+=HASH_BYTES){
+    uint64_t key=readLe32(&f.bytes[at])|(uint64_t(f.bytes[at+4])<<32);
+    assert(keys.empty() || keys.back()<key);keys.push_back(key);
+  }
+  test(keys.size()==idx.numHashes);
+  for(auto name:{"doubleclick.net","googleadservices.com","scorecardresearch.com","example.com","github.com","cloudflare.com"}){
+    const uint64_t key=fnv40(name,strlen(name));
+    const bool match=std::binary_search(keys.begin(),keys.end(),key);
+    auto queryList=[&](){return idx.isBlocked(f,name,strlen(name),nullptr,0);};
+    idx.cache.clear();f.reads=0;
+    for(int i=0;i<100;++i){idx.cache.clear();test(queryList()==match);}
+    size_t cold=f.reads;
+    idx.cache.clear();f.reads=0;
+    for(int i=0;i<100;++i)test(queryList()==match);
+    test(cold==100*f.reads);
+    printf("%s 100 次查表，逐次清缓存 %zu 次读取，复用缓存 %zu 次读取\n",name,cold,f.reads);
+    idx.cache.clear();idx.bloomFilter=nullptr;
+    test(queryList()==match);
+    idx.bloomFilter=f.bytes.data()+BL_HEADER_SIZE;
+  }
+}
 int main(){
+  testRealList();
+  testStorageAndStats();
+  testUpdateSchedule();
+  testLookup();
   ClockCache clock;
-  test(clock.due(1000,60000));
+  test(clock.due(1000));
   clock.set(1000,1700000001,2026120,13);
   test(clock.synced() && clock.epoch()==1700000001 && clock.dateKey()==2026120 && clock.hour()==13);
-  test(!clock.due(60999,60000));
-  test(clock.due(61000,60000));
+  test(!clock.due(60999));
+  test(clock.due(61000));
 
+  clock.set(0xfffffff0u,1700000001,2026120,23,30);
+  test(!clock.due(13));test(clock.due(14));
   HashLookupCache hashes;
   test(hashes.get(42)==HashLookupCache::Unknown);
   hashes.put(42,true);
@@ -108,6 +335,10 @@ int main(){
   top.clear();top.get(out,12);test(!out[0].domain[0]);
   std::mt19937_64 rng(42);
   for(int i=0;i<1000;++i){uint64_t h=rng();uint32_t bits=uint32_t(rng()%16777216+1);uint32_t step=uint32_t(h>>32);if(!step)step=UINT32_MAX;for(uint8_t k=0;k<32;++k)test(bloomPosition(h,bits,k)==(uint64_t(uint32_t(h))+uint64_t(k)*step)%bits);}
+  for(unsigned power=0;power<=24;++power)for(uint8_t i=0;i<32;++i){
+    uint64_t h=rng();uint32_t step=uint32_t(h>>32);if(!step)step=UINT32_MAX;
+    test(bloomPosition(h,1u<<power,i)==(uint64_t(uint32_t(h))+uint64_t(i)*step)%(1u<<power));
+  }
   test(bloomPosition(0,1000000,31)==(uint64_t(31)*UINT32_MAX)%1000000);
   auto q=query(),r=response(q);uint8_t buf[512];size_t len=0;DnsCache cache;
   test(cache.put(q.data(),q.size(),r.data(),r.size(),100));
@@ -187,9 +418,31 @@ int main(){
     }
     test(!epdRefreshActive() && epdFaults()==previous+3);
   }
+  // 相同问题不同事务 ID 的并发应答只能占一槽，即使前面有空槽。
+  cache.clear();
+  for(int i=0;i<15;i++) {
+    auto name=std::to_string(i)+".example";auto old=query(name.c_str());auto answer=response(old);
+    test(cache.put(old.data(),old.size(),answer.data(),answer.size(),0));
+  }
+  for(int i=0;i<16;i++) {
+    auto dup=query();dup[1]=uint8_t(i);auto answer=response(dup,60+i);
+    test(cache.put(dup.data(),dup.size(),answer.data(),answer.size(),100+i));
+  }
+  q=query("0.example");test(cache.get(q.data(),q.size(),200,buf,len));
+  q=query();test(cache.get(q.data(),q.size(),200,buf,len) && dns32(buf+len-10)==75);
+  cache.clear();
   q=query();r=response(q,600);test(cache.put(q.data(),q.size(),r.data(),r.size(),0));
   test(cache.get(q.data(),q.size(),1000,buf,len) && dns32(buf+len-10)==599);
   cache.expire(300000);test(!cache.get(q.data(),q.size(),300000,buf,len));
+  // UDP 原地读取时，响应覆盖请求后仍保留新事务 ID。未命中不改请求。
+  cache.clear();q=query();r=response(q,60);
+  test(cache.put(q.data(),q.size(),r.data(),r.size(),0));
+  q[0]=0xab;q[1]=0xcd;memcpy(buf,q.data(),q.size());
+  test(cache.get(buf,q.size(),1000,buf,len));
+  test(len==r.size() && dns16(buf)==0xabcd && dns32(buf+len-10)==59);
+  q=query("another.example");memcpy(buf,q.data(),q.size());
+  test(!cache.get(buf,q.size(),1500,buf,len) && !memcmp(buf,q.data(),q.size()));
+  q=query();
   // CNAME 链各资源记录独立递减，以最短 TTL 限制驻留。
   r=q;r[2]=0x81;r[3]=0x80;r[7]=2;
   uint8_t cn[]={0xc0,0x0c,0,5,0,1,0,0,0,20,0,2,0xc0,0x0c};
@@ -200,5 +453,6 @@ int main(){
   r=response(q);r[q.size()+12]=1;r[q.size()+13]=2;r[q.size()+14]=3;r[q.size()+15]=4;
   r[q.size()+3]=5;r[q.size()+11]=4;r[q.size()+12]=0xc0;r[q.size()+13]=0;
   test(!cache.put(q.data(),q.size(),r.data(),r.size(),0));
+  testDevice();
   printf("C++ 核心断言通过：%d 项\n",checks);
 }

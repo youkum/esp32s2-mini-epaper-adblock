@@ -2,31 +2,6 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-
-// 固定 128 项直接映射缓存，避免重复域名反复进行 LittleFS 二分查找。
-class HashLookupCache {
- public:
-  enum Result : uint8_t { Unknown = 0, Miss = 1, Hit = 2 };
-  Result get(uint64_t hash) const {
-    const Entry& entry = entries[slot(hash)];
-    return entry.key == hash ? Result(entry.result) : Unknown;
-  }
-  void put(uint64_t hash, bool hit) {
-    Entry& entry = entries[slot(hash)];
-    entry.key = hash;
-    entry.result = hit ? Hit : Miss;
-  }
-  void clear() { for (Entry& entry : entries) entry.result = Unknown; }
- private:
-  struct Entry { uint64_t key = 0; uint8_t result = Unknown; };
-  static size_t slot(uint64_t hash) { return size_t(hash ^ (hash >> 32)) & (COUNT - 1); }
-  static constexpr size_t COUNT = 128;
-  Entry entries[COUNT] = {};
-};
-#pragma once
-#include <stdint.h>
-#include <stddef.h>
-#include <string.h>
 inline uint16_t dns16(const uint8_t* p) { return uint16_t(p[0])<<8 | p[1]; }
 inline uint32_t dns32(const uint8_t* p) { return uint32_t(dns16(p))<<16 | dns16(p+2); }
 inline void dnsPut32(uint8_t* p, uint32_t n) { p[0]=n>>24; p[1]=n>>16; p[2]=n>>8; p[3]=n; }
@@ -87,6 +62,9 @@ class DnsCache {
     uint32_t stored=0, lifetime=0, used=0;
   } entries[SLOTS] = {};
   uint32_t clock=0;
+  static bool matches(const Entry& e,const uint8_t* q,size_t len) {
+    return len==e.qend && dns16(q+2)==e.flags && !memcmp(q+12,e.packet+12,len-12);
+  }
   bool eligible(const uint8_t* q,size_t len) const {
     int end=dnsQuestionEnd(q,len);
     return end && size_t(end)==len && !(q[2]&0xfe) && q[3]==0 &&
@@ -103,8 +81,10 @@ public:
       uint32_t age=(now-e.stored)/1000;
       if (!e.len) continue;
       if (age>=e.lifetime) { e.len=0; continue; }
-      if (len!=e.qend || dns16(q+2)!=e.flags || memcmp(q+12,e.packet+12,len-12)) continue;
-      memcpy(out,e.packet,e.len); out[0]=q[0]; out[1]=q[1]; outLen=e.len;
+      if (!matches(e,q,len)) continue;
+      // UDP 可原地覆盖问题，先保留当前事务 ID，再复制应答。
+      const uint8_t id0=q[0],id1=q[1];
+      memcpy(out,e.packet,e.len); out[0]=id0; out[1]=id1; outLen=e.len;
       for(size_t i=0;i<e.ttls;++i) {
         uint16_t at=e.ttlAt[i]; uint32_t original=dns32(out+at);
         dnsPut32(out+at,original>age ? original-age : 0);
@@ -132,7 +112,10 @@ public:
     }
     if (at!=rlen) return false;
     Entry* slot=&entries[0];
-    for(auto& e:entries) { if(!e.len) {slot=&e;break;} if(e.used<slot->used) slot=&e; }
+    for(auto& e:entries) {
+      if(e.len && matches(e,q,qlen)) { slot=&e;break; }
+      if(!e.len || (slot->len && clock-e.used>clock-slot->used))slot=&e;
+    }
     memcpy(slot->packet,r,rlen); memcpy(slot->ttlAt,offsets,count*sizeof(uint16_t));
     slot->len=rlen; slot->qend=qlen; slot->flags=dns16(q+2); slot->ttls=count;
     slot->stored=now; slot->lifetime=life; slot->used=++clock; ++inserts; return true;

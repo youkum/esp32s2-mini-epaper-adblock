@@ -8,10 +8,11 @@
 // 本地时间只每分钟转换一次，DNS 热路径直接读取缓存。
 class ClockCache {
  public:
-  bool due(uint32_t nowMs, uint32_t intervalMs) const {
-    return !sampled || uint32_t(nowMs - sampledAtMs) >= intervalMs;
+  bool due(uint32_t nowMs) const {
+    return !sampled || uint32_t(nowMs - sampledAtMs) >= nextInMs;
   }
-  void set(uint32_t nowMs, time_t newEpoch, int newDateKey, int newHour) {
+  void set(uint32_t nowMs, time_t newEpoch, int newDateKey, int newHour, uint32_t delayMs=60000) {
+    nextInMs=delayMs;
     sampledAtMs = nowMs; epochData = newEpoch; dateKeyData = newDateKey;
     hourData = newHour; sampled = true;
   }
@@ -20,7 +21,7 @@ class ClockCache {
   int dateKey() const { return dateKeyData; }
   int hour() const { return hourData; }
  private:
-  uint32_t sampledAtMs = 0;
+  uint32_t sampledAtMs = 0, nextInMs = 60000;
   time_t epochData = 0;
   int dateKeyData = 0;
   int hourData = -1;
@@ -56,19 +57,18 @@ void trackerGetTop(TopEntry* out, int n);
 
 // 供柱状条使用的当前小时 / 每小时直方图。
 uint32_t trackerHourBlocked(int hour);
-uint32_t trackerHourTotal(int hour);
 
 // 按天统计的合计（日历日切换时清零）。
 uint32_t trackerTodayBlocked();
-uint32_t trackerTodayTotal();
+uint32_t trackerTodayAllowed();
 uint32_t trackerAllTimeBlocked();
-uint32_t trackerAllTimeTotal();
+uint32_t trackerAllTimeAllowed();
 
 // 累计总量跨重启保留（持久化到 LittleFS）。
 void trackerLoad();
-void trackerSave(bool force = false);
+bool trackerSave(bool force = false);
 
-// 由 DNS 路径在发现日期变化时调用。
+// 由时钟服务在发现日期变化时调用。
 void trackerRollDay();
 
 // 今日单个小时的最高拦截数——用于给柱状条定标。

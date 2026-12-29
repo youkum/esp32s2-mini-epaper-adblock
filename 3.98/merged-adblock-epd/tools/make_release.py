@@ -14,9 +14,14 @@ import subprocess
 import sys
 
 PROJECT = Path(__file__).resolve().parents[1]
-PIO_HOME = Path(os.environ.get("PLATFORMIO_CORE_DIR") or Path.home() / ".platformio")
-BUILD = PROJECT / ".pio" / "build" / "s2mini"
 OUT = PROJECT / "firmware-merged.bin"
+PIO_HOME = Path(os.environ.get("PLATFORMIO_CORE_DIR") or Path.home() / ".platformio")
+
+
+def build_directory(project):
+    """与 PlatformIO 共用构建根目录，兼容默认目录和外置构建。"""
+    root = Path(os.environ.get("PLATFORMIO_BUILD_DIR") or ".pio/build").expanduser()
+    return project / root / "s2mini"
 
 
 def image_layout(project, pio_home):
@@ -67,7 +72,7 @@ def main():
     if not esptool.is_file():
         parser.exit(1, "未找到 %s；请先完成 s2mini 构建，并保持 PLATFORMIO_CORE_DIR 一致\n" % esptool)
     try:
-        images = collect_images(BUILD, image_layout(PROJECT, PIO_HOME), options.no_fs)
+        images = collect_images(build_directory(PROJECT), image_layout(PROJECT, PIO_HOME), options.no_fs)
     except (ValueError, KeyError, OSError) as error:
         parser.exit(1, str(error) + "\n")
 

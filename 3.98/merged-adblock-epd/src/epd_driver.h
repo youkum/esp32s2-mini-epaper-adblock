@@ -5,6 +5,7 @@ void gpioInit();
 // 仅提交帧，不等待、不覆盖正在进行的帧。所有阶段由 loop() 服务。
 bool epdSendFrame(void (*renderBand)(int rBase, int rows, uint8_t* buf));
 bool epdRefreshActive();
+bool epdRefreshFailed();
 bool epdServiceRefresh();
 const char* epdStatus();
 const char* epdError();

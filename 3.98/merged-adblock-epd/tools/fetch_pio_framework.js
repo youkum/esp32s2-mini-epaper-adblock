@@ -1,25 +1,20 @@
 #!/usr/bin/env node
-// Fetch the espressif32 Arduino framework tarball straight into
-// PlatformIO's download cache, over several parallel HTTP range
-// connections.
-//
-// Why: dl.registry.platformio.org gives us ~36 KB/s per connection, so a
-// single 246 MB download takes over an hour and frequently stalls.
-// PlatformIO caches a download as .cache/downloads/<sha1(url+checksum)>
-// and skips the transfer entirely when that file already exists, so
-// filling the cache out-of-band is enough to make "pio run" proceed.
-//
-// Usage:
-//   node fetch_pio_framework.js <url> <destPath> <sha256> <totalBytes> [connections]
-
+// 并行下载 PlatformIO 框架，支持续传。只有长度与 SHA-256 都匹配才替换下载缓存。
+// 用法：node fetch_pio_framework.js <url> <destPath> <sha256> <totalBytes> [connections]
+const { pipeline } = require("node:stream/promises");
 const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
 const [url, destPath, sha256, totalStr, connStr] = process.argv.slice(2);
-const total = parseInt(totalStr, 10);
-const CONNS = parseInt(connStr || "8", 10);
+const total = Number(totalStr);
+const CONNS = Number(connStr || "8");
+if (!destPath || !/^https:\/\//i.test(url) || !/^[a-f0-9]{64}$/i.test(sha256) ||
+    !Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(CONNS) || CONNS <= 0) {
+  console.error("请指定 HTTPS 地址、缓存路径、SHA-256、总字节数及正整数并发数");
+  process.exit(1);
+}
 const PART_DIR = destPath + ".parts";
 const LOG = destPath + ".log";
 
@@ -32,87 +27,94 @@ function log(m) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// dl.registry.platformio.org answers with a 302 to object storage, so
-// redirects have to be followed by hand; Range survives the hop.
+// 注册表会跳转至对象存储，跳转后仍要保留 Range。
 function openRange(url, from, end, depth) {
   return new Promise((resolve) => {
     const req = https.get(url, { headers: { Range: "bytes=" + from + "-" + end } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        if (depth <= 0) return resolve({ err: "too many redirects" });
-        const next = new URL(res.headers.location, url).toString();
+        if (depth <= 0) return resolve({ err: "跳转次数过多" });
+        let next;
+        try { next = new URL(res.headers.location, url).toString(); }
+        catch { return resolve({ err: "跳转地址无效" }); }
         return resolve(openRange(next, from, end, depth - 1));
       }
       if (res.statusCode !== 206) {
         res.resume();
-        return resolve({ err: "status " + res.statusCode });
+        return resolve({ err: "HTTP 状态 " + res.statusCode });
+      }
+      if (res.headers["content-range"] !== "bytes " + from + "-" + end + "/" + total) {
+        res.destroy();
+        return resolve({ invalid: true });
       }
       resolve({ res });
     });
-    req.setTimeout(45000, () => req.destroy(new Error("idle timeout")));
+    req.setTimeout(45000, () => req.destroy(new Error("读取超时")));
     req.on("error", (e) => resolve({ err: e.message }));
   });
 }
 
 async function fetchRange(url, from, end, partPath) {
   const opened = await openRange(url, from, end, 5);
-  if (opened.err) return { ok: false, reason: opened.err };
-  const res = opened.res;
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (ok, reason) => { if (!settled) { settled = true; resolve({ ok, reason }); } };
-    const ws = fs.createWriteStream(partPath, { flags: "a" });
-    res.pipe(ws);
-    res.on("error", (e) => { ws.destroy(); done(false, "read " + e.message); });
-    ws.on("error", (e) => { res.destroy(); done(false, "write " + e.message); });
-    ws.on("finish", () => done(true, "ok"));
-    res.on("aborted", () => { ws.destroy(); done(false, "aborted"); });
-  });
+  if (opened.invalid) throw Error("服务器返回的分片范围不符");
+  if (opened.err) return opened.err;
+  try {
+    await pipeline(opened.res, fs.createWriteStream(partPath, { flags: "a" }));
+    return "";
+  } catch (error) { return error.message; }
 }
 
-async function fetchPart(i, start, end) {
-  const partPath = path.join(PART_DIR, "part" + String(i).padStart(2, "0") + ".bin");
+async function fetchPart(file, start, end) {
   const want = end - start + 1;
   for (let attempt = 1; attempt <= 80; attempt++) {
-    let have = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-    if (have > want) { fs.truncateSync(partPath, want); have = want; }
-    if (have >= want) return true;
-    const res = await fetchRange(url, start + have, end, partPath);
-    const now = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
-    log("part" + String(i).padStart(2, "0") + " attempt " + attempt + " " + (res.ok ? "ok" : "fail(" + res.reason + ")") +
-        " " + (now / 1048576).toFixed(2) + "/" + (want / 1048576).toFixed(2) + " MB");
-    if (now >= want) return true;
-    await sleep(res.ok ? 500 : 2500);
+    const have = fs.existsSync(file) ? fs.statSync(file).size : 0;
+    if (have === want) return;
+    if (have > want) {
+      fs.unlinkSync(file);
+      throw Error("分片超出预期长度，已清理，请重试");
+    }
+    const error = await fetchRange(url, start + have, end, file);
+    const now = fs.existsSync(file) ? fs.statSync(file).size : 0;
+    log(path.basename(file) + " 第 " + attempt + " 次，" + now + "/" + want + " 字节 " + error);
+    if (now === want && !error) return;
+    await sleep(error ? 2500 : 500);
   }
-  return false;
+  throw Error("分片下载未完成");
 }
 
-(async () => {
-  log("start conns=" + CONNS + " total=" + (total / 1048576).toFixed(1) + " MB");
-  const chunk = Math.ceil(total / CONNS);
-  const jobs = [];
-  for (let i = 0; i < CONNS; i++) {
-    const start = i * chunk;
-    if (start >= total) break;
-    const end = Math.min(start + chunk - 1, total - 1);
-    jobs.push(fetchPart(i, start, end));
-  }
-  const results = await Promise.all(jobs);
-  if (results.some((r) => !r)) { log("ABORT: some parts incomplete"); process.exit(1); }
+async function* joinParts(files) {
+  for (const file of files) yield* fs.createReadStream(file);
+}
 
-  const out = fs.openSync(destPath, "w");
-  const hash = crypto.createHash("sha256");
-  for (let i = 0; i < CONNS; i++) {
-    const p = path.join(PART_DIR, "part" + String(i).padStart(2, "0") + ".bin");
-    if (!fs.existsSync(p)) continue;
-    const buf = fs.readFileSync(p);
-    fs.writeSync(out, buf);
-    hash.update(buf);
+async function main() {
+  const chunk = Math.ceil(total / CONNS);
+  const files = [];
+  for (let start = 0; start < total; start += chunk) {
+    files.push(path.join(PART_DIR, "part" + String(files.length).padStart(2, "0") + ".bin"));
   }
-  fs.closeSync(out);
-  const got = hash.digest("hex");
-  const size = fs.statSync(destPath).size;
-  log("assembled " + size + " bytes, sha256 " + got);
-  if (got !== sha256) { log("CHECKSUM MISMATCH, expected " + sha256); process.exit(2); }
-  log("OK - cache primed at " + destPath);
-})();
+  await Promise.all(files.map((file, i) => fetchPart(file, i * chunk, Math.min((i + 1) * chunk, total) - 1)));
+
+  const temp = destPath + ".tmp-" + crypto.randomBytes(8).toString("hex");
+  try {
+    await pipeline(joinParts(files), fs.createWriteStream(temp, { flags: "wx" }));
+    const hash = crypto.createHash("sha256");
+    for await (const data of fs.createReadStream(temp)) hash.update(data);
+    const got = hash.digest("hex");
+    const size = fs.statSync(temp).size;
+    log("合并完成，" + size + " 字节，SHA-256 " + got);
+    if (size !== total || got !== sha256.toLowerCase()) {
+      // 不能判断具体是哪一片损坏。下次必须重新下载这些分片。
+      for (const file of files) fs.unlinkSync(file);
+      process.exitCode = 2;
+      throw Error("长度或摘要不符，未替换原缓存");
+    }
+    fs.renameSync(temp, destPath);
+    log("校验通过，缓存已更新到 " + destPath);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = process.exitCode || 1;
+});

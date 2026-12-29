@@ -13,5 +13,6 @@ with tempfile.TemporaryDirectory(prefix='adblock-native-') as d:
     subprocess.run(cmd+['-std=c++17','-O1','-g','-UNDEBUG','-Wall','-Wextra','-Werror',
         '-DBOARD_PROFILE_ESP32_S2_MINI','-DEPD_PANEL_75_JDY79668',
         '-I'+str(root/'tools/native'),'-I'+str(root/'src'),
-        str(root/'tools/native/test_core.cpp'),str(root/'src/epd_driver.cpp'),'-o',str(exe)],check=True)
-    subprocess.run([str(exe)],check=True)
+        str(root/'tools/native/test_core.cpp'),str(root/'src/epd_driver.cpp'),
+        str(root/'src/dashboard.cpp'),str(root/'src/display.cpp'),str(root/'src/cjk_font.cpp'),'-o',str(exe)],check=True)
+    subprocess.run([str(exe)],cwd=root,check=True)

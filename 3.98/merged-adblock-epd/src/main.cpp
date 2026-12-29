@@ -19,6 +19,7 @@
 #include <WebServer.h>
 #include <WiFiClientSecure.h>
 #include <atomic>
+#include <utility>
 #include "esp_ota_ops.h"
 #include "esp_image_format.h"
 #include "mbedtls/sha256.h"
@@ -27,6 +28,7 @@
 #include "lwip/etharp.h"
 #include "lwip/netif.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_system.h"        // 提供 esp_reset_reason()
 #include "esp_wifi.h"          // 提供 esp_wifi_get_config()，用于 NVS 凭据回退
 
@@ -35,9 +37,13 @@
 #include "dashboard.h"
 #include "epd_driver.h"
 #include "tracker.h"
-#include "bloom_hash.h"
+#include "blocklist_lookup.h"
+#include "dns_io.h"
 #include "dns_cache.h"
 #include "http_reader.h"
+#include "atomic_file.h"
+#include "update_schedule.h"
+#include "json_stream.h"
 #include "secrets.h"
 #include "dashboard_html.h"
 
@@ -48,16 +54,14 @@ static uint32_t dnsRetries=0, dnsTimeouts=0, dnsRejected=0;
 static const uint16_t DNS_PORT = 53;
 static const char* BLOCKLIST_PATH = "/blocklist.bin";
 static const char* BLOCKLIST_TMP = "/blocklist.tmp";
-static const int HASH_BYTES = 5;
-static const uint64_t HASH_MASK = (1ULL << (HASH_BYTES * 8)) - 1;
 static const int DNS_BUF_SIZE = 1232;
 static const int MAX_PENDING = 32;
 static const int MAX_CLIENTS = 96;
 static const int MAX_CUSTOM = 200;
 static const int MAX_BAN = 32;
 static const uint32_t UPSTREAM_TIMEOUT_MS = 2000;
-static const uint32_t REMOTE_FETCH_IDLE_MS = 3000;
-static const char* DASHBOARD_ETAG = "adblk-console-v5";
+static UpdateSchedule autoUpdate;
+static const char* DASHBOARD_ETAG = "\"adblk-console-v6\"";
 
 // ---- 日志 ----
 #ifdef NDEBUG
@@ -77,10 +81,11 @@ uint8_t* colorBuf = nullptr;
 // ---- 前向声明 ----
 WebServer web(80);
 static const char* COLLECTED_HEADERS[] = {"Authorization", "If-None-Match", "Origin", "Referer", "X-CSRF-Token"};
-String updateUrl, updateStatus = "never";
+String updateUrl, updateStatus = "尚未更新";
 uint32_t updateIntervalH = 24;
 static uint32_t lastDnsActivityMs = 0;
-static bool fetchBlocklist(String url);
+static bool networkStarted=false, fsReady=false;
+static uint32_t dnsBindFailures=0;
 static uint32_t restartAt=0, maxLoopUs=0;
 enum class UpdateOwner { None, Remote, Rules, Firmware };
 static UpdateOwner updateOwner=UpdateOwner::None;
@@ -93,17 +98,13 @@ static const char* CA_PATH="/blocklist-ca.pem";
 static String otaStatus="未开始";
 static uint32_t otaBytes=0, otaExpected=0;
 
-
 // 在 setup() 中一次性捕获；随心跳上报，这样无需接 UART 探针就能把
 // 自发重启与 flash/OTA 复位区分开来。
 static uint8_t g_bootReason = 0;
 
-// RTC 定时器在软件复位之后仍在继续计时，因此复位或 OTA 后
-// millis() 的起点可能已经是几千秒。所以运行时长以 setup() 中
-// 首次读到的 millis() 为基准上报。
-static uint32_t g_bootMillis = 0;
-
-uint32_t deviceUptimeSec() { return (millis() - g_bootMillis) / 1000; }
+// 用单调微秒计时器计算运行时长，避免 millis() 每约 49.7 天回绕。
+static int64_t bootUs=0;
+uint32_t deviceUptimeSec() { return uint32_t((esp_timer_get_time()-bootUs)/1000000); }
 const char* deviceIpStr() {
   static char s[20];
   if (WiFi.status() != WL_CONNECTED) { snprintf(s, sizeof(s), "offline"); return s; }
@@ -111,53 +112,9 @@ const char* deviceIpStr() {
   return s;
 }
 
-// ---- 哈希 ----
-static uint64_t fnv64(const char* s, size_t n) {
-  uint64_t h = 0xcbf29ce484222325ULL;
-  for (size_t i = 0; i < n; i++) { h ^= (uint8_t)s[i]; h *= 0x100000001b3ULL; }
-  return h;
-}
-static inline uint64_t fnv40(const char* s, size_t n) { return fnv64(s, n) & HASH_MASK; }
-
 // ---- 黑名单（flash 哈希表 + RAM Bloom 过滤器）----
-static const uint8_t BL_MAGIC[4] = {'C','A','D','B'};
-static const uint8_t BL_VERSION = 1;
-static const int BL_HEADER_SIZE = 20;
-
 File blocklist;
-uint32_t numHashes = 0;
-uint32_t hashTableOffset = 0;
-
-uint8_t* bloomFilter = nullptr;
-uint32_t bloomBits = 0;
-uint8_t bloomK = 0;
-static HashLookupCache hashLookupCache;
-
-static bool bloomMayContain(uint64_t h64) {
-  if (!bloomFilter || bloomBits == 0 || bloomK == 0) return true;
-  for (uint8_t i = 0; i < bloomK; i++) {
-    uint32_t pos = bloomPosition(h64, bloomBits, i);
-    if (!(bloomFilter[pos >> 3] & (1 << (pos & 7)))) return false;
-  }
-  return true;
-}
-
-static bool inFlash(uint64_t h) {
-  if (!blocklist || numHashes == 0) return false;
-  int32_t lo = 0, hi = (int32_t)numHashes - 1;
-  uint8_t b[HASH_BYTES];
-  while (lo <= hi) {
-    int32_t mid = (lo + hi) >> 1;
-    if (!blocklist.seek(hashTableOffset + (uint32_t)mid * HASH_BYTES) ||
-        blocklist.read(b, HASH_BYTES) != HASH_BYTES) return false;
-    uint64_t v = 0;
-    for (int k = 0; k < HASH_BYTES; k++) v |= (uint64_t)b[k] << (8 * k);
-    if (v < h) lo = mid + 1;
-    else if (v > h) hi = mid - 1;
-    else return true;
-  }
-  return false;
-}
+static BlocklistIndex rules;
 
 // ---- 自定义域名 ----
 String customDom[MAX_CUSTOM];
@@ -166,49 +123,21 @@ int numCustom = 0;
 
 static void sortCustom() {
   for (int i = 1; i < numCustom; i++) {
-    uint64_t h = customHash[i]; String d = customDom[i];
+    if(customHash[i-1]<=customHash[i]) continue;
+    uint64_t h = customHash[i]; String d = std::move(customDom[i]);
     int j = i - 1;
-    while (j >= 0 && customHash[j] > h) { customHash[j+1] = customHash[j]; customDom[j+1] = customDom[j]; j--; }
-    customHash[j+1] = h; customDom[j+1] = d;
+    while (j >= 0 && customHash[j] > h) { customHash[j+1] = customHash[j]; customDom[j+1] = std::move(customDom[j]); j--; }
+    customHash[j+1] = h; customDom[j+1] = std::move(d);
   }
 }
-static bool inCustom(uint64_t h) {
-  int lo = 0, hi = numCustom - 1;
-  while (lo <= hi) {
-    int mid = (lo + hi) >> 1;
-    if (customHash[mid] < h) lo = mid + 1;
-    else if (customHash[mid] > h) hi = mid - 1;
-    else return true;
-  }
-  return false;
-}
-
 static bool isBlocked(const char* domain, size_t dlen) {
-  const char* p = domain;
-  size_t remaining = dlen;
-  while (remaining > 0) {
-    uint64_t h64 = fnv64(p, remaining);
-    uint64_t h40 = h64 & HASH_MASK;
-    bool checkFlash = bloomMayContain(h64);
-    if (inCustom(h40) || (checkFlash && inFlash(h40))) return true;
-    const char* dot = (const char*)memchr(p, '.', remaining);
-    if (!dot) break;
-    size_t consumed = (size_t)(dot - p) + 1;
-    remaining -= consumed;
-    p = dot + 1;
-    if (!memchr(p, '.', remaining)) break;
-  }
-  return false;
+  return rules.isBlocked(blocklist,domain,dlen,customHash,numCustom);
 }
 // 配置文件先写同目录临时文件，再原子替换；校验失败不截断旧配置。
-static bool writeConfig(const char* path,const String& text) {
-  String staged=String(path)+".tmp";
-  File f=LittleFS.open(staged,"w");
-  bool ok=f && f.print(text)==text.length();
-  if(f) { f.flush(); f.close(); }
-  ok=ok && LittleFS.rename(staged,path);
-  if(!ok) LittleFS.remove(staged);
-  return ok;
+static bool writeConfig(const char* path,const char* staged,const String& first,const String& second) {
+  return fsReady && replaceFile(path,staged,first.length()+second.length()+2,[&](File& f){
+    return writeLine(f,first) && writeLine(f,second);
+  });
 }
 // ---- 持久化：自定义域名 ----
 static bool validCustomDomain(const String& d) {
@@ -227,18 +156,16 @@ static void loadCustom() {
   while (f.available() && numCustom < MAX_CUSTOM) {
     String l = f.readStringUntil('\n'); l.trim(); l.toLowerCase();
     if (validCustomDomain(l)) {
-      customDom[numCustom] = l;
       customHash[numCustom] = fnv40(l.c_str(), l.length());
+      customDom[numCustom] = std::move(l);
       numCustom++;
     }
   }
   f.close();
   sortCustom();
 }
-static bool saveCustom() {
-  String text;
-  for(int i=0;i<numCustom;++i) text+=customDom[i]+"\n";
-  return writeConfig("/custom.txt",text);
+static bool saveCustom(int count,int skip=-1) {
+  return fsReady && replaceLines("/custom.txt","/custom.txt.tmp",customDom,count,skip);
 }
 static bool addCustom(String d) {
   d.trim(); d.toLowerCase();
@@ -246,22 +173,25 @@ static bool addCustom(String d) {
   if(d.endsWith(".")) d.remove(d.length()-1);
   if (!validCustomDomain(d) || numCustom >= MAX_CUSTOM) return false;
   for (int i = 0; i < numCustom; i++) if (customDom[i] == d) return false;
-  customDom[numCustom] = d;
+  // 新规则先放在有效范围之外，落盘成功才纳入查询。
   customHash[numCustom] = fnv40(d.c_str(), d.length());
+  customDom[numCustom] = std::move(d);
+  if(!saveCustom(numCustom+1)) { customDom[numCustom]=""; return false; }
   numCustom++;
   sortCustom();
   dnsCache.clear();
-  if(!saveCustom()) { loadCustom(); return false; }
   return true;
 }
 static bool removeCustom(String d) {
   d.toLowerCase();
   if (d.startsWith("www.")) d = d.substring(4);
   for (int i = 0; i < numCustom; i++) if (customDom[i] == d) {
-    for (int j = i; j < numCustom - 1; j++) { customDom[j] = customDom[j+1]; customHash[j] = customHash[j+1]; }
-    numCustom--;
+    if(!saveCustom(numCustom,i)) return false;
+    for(int j=i;j<numCustom-1;++j) {
+      customDom[j]=std::move(customDom[j+1]); customHash[j]=customHash[j+1];
+    }
+    customDom[--numCustom]="";
     dnsCache.clear();
-    if(!saveCustom()) { loadCustom(); return false; }
     return true;
   }
   return false;
@@ -270,19 +200,6 @@ static bool removeCustom(String d) {
 // ---- 已封禁 IP ----
 uint32_t bannedIP[MAX_BAN]; int numBanned = 0;
 static bool isBannedIP(uint32_t ip) { for (int i = 0; i < numBanned; i++) if (bannedIP[i] == ip) return true; return false; }
-static bool addBannedIP(uint32_t ip) {
-  if (isBannedIP(ip) || numBanned >= MAX_BAN) return false;
-  bannedIP[numBanned++] = ip;
-  return true;
-}
-static bool removeBannedIP(uint32_t ip) {
-  for (int i = 0; i < numBanned; i++) if (bannedIP[i] == ip) {
-    for (int j = i; j < numBanned - 1; j++) bannedIP[j] = bannedIP[j+1];
-    numBanned--;
-    return true;
-  }
-  return false;
-}
 static void loadBanned() {
   numBanned = 0;
   File f = LittleFS.open("/banned.txt", "r");
@@ -294,16 +211,23 @@ static void loadBanned() {
   }
   f.close();
 }
-static bool saveBanned() {
-  String text;
-  for(int i=0;i<numBanned;++i) text+=IPAddress(bannedIP[i]).toString()+"\n";
-  return writeConfig("/banned.txt",text);
+static bool saveBanned(const uint32_t* ips,int count) {
+  char lines[MAX_BAN*16+1];
+  size_t n=0;
+  for(int i=0;i<count;++i) {
+    IPAddress ip(ips[i]);
+    int len=snprintf(lines+n,sizeof(lines)-n,"%u.%u.%u.%u\n",ip[0],ip[1],ip[2],ip[3]);
+    if(len<=0 || size_t(len)>=sizeof(lines)-n) return false;
+    n+=size_t(len);
+  }
+  return fsReady && replaceFile("/banned.txt","/banned.txt.tmp",n,[&](File& f){
+    return !n || f.write(reinterpret_cast<const uint8_t*>(lines),n)==n;
+  });
 }
 
 // ---- 客户端表 ----
 struct Dev { uint32_t ip; uint8_t mac[6]; uint32_t blocked, allowed, lastSeen; bool banned; };
 Dev clients[MAX_CLIENTS]; int numClients = 0; static int lastClientSlot = -1;
-uint32_t totalBlocked = 0, totalAllowed = 0;
 
 static void getMac(uint32_t ip, uint8_t* mac) {
   memset(mac, 0, 6);
@@ -324,9 +248,10 @@ static Dev* getClient(uint32_t ip) {
     }
   int slot = numClients;
   if (numClients >= MAX_CLIENTS) {
+    const uint32_t now=millis();
     int oldest = 0;
     for (int i = 1; i < numClients; i++)
-      if (clients[i].lastSeen < clients[oldest].lastSeen) oldest = i;
+      if (now-clients[i].lastSeen > now-clients[oldest].lastSeen) oldest = i;
     slot = oldest;
   } else {
     numClients++;
@@ -341,6 +266,7 @@ static Dev* getClient(uint32_t ip) {
 
 // ---- DNS 解析 ----
 static size_t parseQuery(const uint8_t* pkt, int len, char* out, uint16_t* qtype, int* qend) {
+  *qend=0;
   if (!dnsQuestionEnd(pkt, len) || (pkt[2]&0x80)) return 0;
   int i = 12; size_t o = 0;
   while (i < len) {
@@ -396,7 +322,6 @@ static int pendingCapacity = MAX_PENDING;
 static uint16_t nextDnsID = 0;
 static uint8_t tcpQuery[DNS_BUF_SIZE];
 static bool tcpBackup = false;
-static uint16_t tcpWireID = 0;
 static void initDnsMemory() {
   pendingQueries = (uint8_t*)heap_caps_malloc(MAX_PENDING*DNS_BUF_SIZE, MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if (!pendingQueries) {
@@ -411,13 +336,11 @@ static void sendPending(int i) {
   upstream.beginPacket(p.backup ? dnsSecondary : dnsPrimary,DNS_PORT);
   upstream.write(pendingQueries+i*DNS_BUF_SIZE,p.queryLen); upstream.endPacket(); p.sentMs=millis();
 }
-static void dnsFailure(uint8_t* q,int len) {
+// 调用方只回送问题段，舍弃 EDNS 等附加记录。
+static void dnsFailure(uint8_t* q) {
   q[2]=(q[2]&1)|0x80; q[3]=0x82;
   memset(q+6,0,6);
-  // 保留一个问题，丢弃 EDNS 及其他附加记录。
-  (void)len;
 }
-
 
 // 每轮在客户端套接字（handleDns）和上游套接字（pollUpstream）上各
 // 处理一小批数据报。这并不会抬高突发上限：SDK 的 lwIP UDP 接收邮箱
@@ -443,7 +366,7 @@ static void expirePending() {
     if(!p.backup && dnsSecondary!=dnsPrimary) { p.backup=true; ++dnsRetries; sendPending(i); }
     else {
       uint8_t* q=pendingQueries+i*DNS_BUF_SIZE;
-      q[0]=p.originalID>>8; q[1]=p.originalID; dnsFailure(q,p.queryLen);
+      q[0]=p.originalID>>8; q[1]=p.originalID; dnsFailure(q);
       dnsServer.beginPacket(p.clientIP,p.clientPort); dnsServer.write(q,dnsQuestionEnd(q,p.queryLen)); dnsServer.endPacket();
       p.active=false; --pendingCount; ++dnsTimeouts;
     }
@@ -451,10 +374,10 @@ static void expirePending() {
 }
 static void pollUpstream(uint8_t* buf,int bufSize) {
   for(int k=0;k<DNS_DRAIN_MAX;++k) {
-    int sz=upstream.parsePacket(); if(sz<=0) return;
+    int len=readDnsDatagram(upstream,buf,bufSize);
+    if(!len)return;
     IPAddress source=upstream.remoteIP(); uint16_t port=upstream.remotePort();
-    int len=upstream.read(buf,bufSize);
-    if(sz>bufSize || len<12 || port!=DNS_PORT) { ++dnsRejected; continue; }
+    if(len<12 || port!=DNS_PORT) { ++dnsRejected; continue; }
     int i=0;
     for(;i<pendingCapacity;++i) if(pending[i].active && pending[i].wireID==dns16(buf)) break;
     if(i==pendingCapacity) { ++dnsRejected; continue; }
@@ -471,17 +394,16 @@ static uint8_t dnsBuf[DNS_BUF_SIZE];
 
 // 只处理一个数据报。邮箱为空时返回 false。
 static bool serveOneDns() {
-  int sz = dnsServer.parsePacket();
-  if (sz <= 0) return false;
+  int qlen = readDnsDatagram(dnsServer,dnsBuf,sizeof(dnsBuf));
+  if (!qlen) return false;
+  if (qlen < 13) { ++dnsRejected;return true; }
   lastDnsActivityMs = millis();
   IPAddress cip = dnsServer.remoteIP();
   uint16_t cport = dnsServer.remotePort();
-  int qlen = dnsServer.read(dnsBuf, sizeof(dnsBuf));
-  if (sz > DNS_BUF_SIZE || qlen < 13) return true;
 
   char domain[256]; uint16_t qtype = 0; int qend = qlen;
   size_t dl = parseQuery(dnsBuf, qlen, domain, &qtype, &qend);
-  if (!dnsQuestionEnd(dnsBuf,qlen) || (dnsBuf[2]&0x80) || qend+28>DNS_BUF_SIZE) { ++dnsRejected; return true; }
+  if (!qend || qend+28>DNS_BUF_SIZE) { ++dnsRejected; return true; }
 
   Dev* c = getClient((uint32_t)cip);
   bool ban = c && c->banned;
@@ -489,21 +411,19 @@ static bool serveOneDns() {
 
   if (blocked) {
     int rlen = buildBlocked(dnsBuf, qend, qtype);
-    totalBlocked++;
     if (c) c->blocked++;
     dnsServer.beginPacket(cip, cport);
     dnsServer.write(dnsBuf, rlen);
     dnsServer.endPacket();
   } else {
-    totalAllowed++; if(c) c->allowed++;
+    if(c) c->allowed++;
     size_t cachedLen=0;
-    uint8_t reply[512];
-    if(dnsCache.get(dnsBuf,qlen,millis(),reply,cachedLen)) {
-      dnsServer.beginPacket(cip,cport); dnsServer.write(reply,cachedLen); dnsServer.endPacket();
+    if(dnsCache.get(dnsBuf,qlen,millis(),dnsBuf,cachedLen)) {
+      dnsServer.beginPacket(cip,cport); dnsServer.write(dnsBuf,cachedLen); dnsServer.endPacket();
     } else {
       int slot=findFreeSlot();
       if(slot<0) {
-        dnsFailure(dnsBuf,qlen); dnsServer.beginPacket(cip,cport);
+        dnsFailure(dnsBuf); dnsServer.beginPacket(cip,cport);
         dnsServer.write(dnsBuf,qend); dnsServer.endPacket(); ++dnsTimeouts;
       } else {
         Pending& p=pending[slot];
@@ -535,12 +455,10 @@ static void handleDns() {
 // 步与步之间让出控制权，与 epdServiceRefresh() 服务面板的方式完全一致。
 //
 // 一次只服务一条连接，且每条连接只承载一个查询，这与上一个实现的
-// 行为相同（它在每次应答后都会调用 stop()）。被转发查询的上游应答
-// 带着哨兵 ID 0xFFFE，它不会与 UDP 路径的 pending 槽位
-// （0..MAX_PENDING-1）冲突，因为那条路径使用的是另一个套接字。
+// 行为相同。TCP 客户端的上游转发使用独立的 UDP 套接字。
 WiFiServer tcpDnsServer(DNS_PORT);
 WiFiClient tcpDnsClient;
-static uint8_t tcpBuf[DNS_BUF_SIZE];
+// tcpQuery 跨轮保留问题。UDP 与 TCP 在主循环依次运行，回复共用 dnsBuf。
 
 enum TcpState { TCP_IDLE, TCP_READ, TCP_FORWARD };
 static TcpState  tcpState    = TCP_IDLE;
@@ -600,7 +518,7 @@ static void handleTcpDns() {
 
     // 报文体，读到刚取出的长度为止。
     while (tcpGot < tcpMsgLen) {
-      int n = tcpDnsClient.read(tcpBuf + tcpGot, tcpMsgLen - tcpGot);
+      int n = tcpDnsClient.read(tcpQuery + tcpGot, tcpMsgLen - tcpGot);
       if (n <= 0) {
         if ((int32_t)(millis() - tcpDeadline) >= 0) tcpDnsReset();
         return;   // 报文尚不完整；让出控制权，下一轮继续
@@ -609,39 +527,37 @@ static void handleTcpDns() {
     }
 
     char domain[256]; uint16_t qtype = 0; int qend = tcpGot;
-    size_t dl = parseQuery(tcpBuf, tcpGot, domain, &qtype, &qend);
-    if(!dnsQuestionEnd(tcpBuf,tcpGot) || (tcpBuf[2]&0x80) || qend+28>DNS_BUF_SIZE) { ++dnsRejected; tcpDnsReset(); return; }
+    size_t dl = parseQuery(tcpQuery, tcpGot, domain, &qtype, &qend);
+    lastDnsActivityMs=millis();
+    if(!qend || qend+28>DNS_BUF_SIZE) { ++dnsRejected; tcpDnsReset(); return; }
     Dev* c = getClient((uint32_t)tcpDnsClient.remoteIP());
     bool ban = c && c->banned;
     bool blocked = ban || (dl && isBlocked(domain, dl));
 
     if (blocked) {
-      int rlen = buildBlocked(tcpBuf, qend, qtype);
-      totalBlocked++; if (c) c->blocked++;
+      int rlen = buildBlocked(tcpQuery, qend, qtype);
+      if (c) c->blocked++;
       if (dl) trackerRecord(domain, blocked);
-      tcpDnsReply(tcpBuf, rlen);
+      tcpDnsReply(tcpQuery, rlen);
       return;
     }
 
-    totalAllowed++; if(c) c->allowed++;
+    if(c) c->allowed++;
     if(dl) trackerRecord(domain,false);
     size_t cachedLen=0;
-    uint8_t cached[512];
-    if(dnsCache.get(tcpBuf,tcpGot,millis(),cached,cachedLen)) { tcpDnsReply(cached,cachedLen); return; }
-    tcpQueryID=dns16(tcpBuf); tcpWireID=++nextDnsID; tcpBackup=false;
-    tcpBuf[0]=tcpWireID>>8; tcpBuf[1]=tcpWireID;
-    memcpy(tcpQuery,tcpBuf,tcpGot);
+    if(dnsCache.get(tcpQuery,tcpGot,millis(),dnsBuf,cachedLen)) { tcpDnsReply(dnsBuf,cachedLen); return; }
+    tcpQueryID=dns16(tcpQuery); const uint16_t tcpWireID=++nextDnsID; tcpBackup=false;
+    tcpQuery[0]=tcpWireID>>8; tcpQuery[1]=tcpWireID;
     tcpUpstream.beginPacket(dnsPrimary,DNS_PORT); tcpUpstream.write(tcpQuery,tcpGot); tcpUpstream.endPacket();
     tcpState=TCP_FORWARD; tcpDeadline=millis()+UPSTREAM_TIMEOUT_MS; return;
   }
-  int sz=tcpUpstream.parsePacket();
-  if(sz>0) {
+  int n=readDnsDatagram(tcpUpstream,dnsBuf,sizeof(dnsBuf));
+  if(n) {
     IPAddress source=tcpUpstream.remoteIP(); uint16_t port=tcpUpstream.remotePort();
-    int n=tcpUpstream.read(tcpBuf,DNS_BUF_SIZE);
-    if(sz<=DNS_BUF_SIZE && port==DNS_PORT && source==(tcpBackup?dnsSecondary:dnsPrimary) &&
-       dnsReplyMatches(tcpQuery,tcpGot,tcpBuf,n)) {
-      dnsCache.put(tcpQuery,tcpGot,tcpBuf,n,millis());
-      tcpBuf[0]=tcpQueryID>>8; tcpBuf[1]=tcpQueryID; tcpDnsReply(tcpBuf,n); return;
+    if(n>=12 && port==DNS_PORT && source==(tcpBackup?dnsSecondary:dnsPrimary) &&
+       dnsReplyMatches(tcpQuery,tcpGot,dnsBuf,n)) {
+      dnsCache.put(tcpQuery,tcpGot,dnsBuf,n,millis());
+      dnsBuf[0]=tcpQueryID>>8; dnsBuf[1]=tcpQueryID; tcpDnsReply(dnsBuf,n); return;
     }
     ++dnsRejected;
   }
@@ -651,7 +567,7 @@ static void handleTcpDns() {
       tcpUpstream.beginPacket(dnsSecondary,DNS_PORT); tcpUpstream.write(tcpQuery,tcpGot); tcpUpstream.endPacket();
       tcpDeadline=millis()+UPSTREAM_TIMEOUT_MS;
     } else {
-      tcpQuery[0]=tcpQueryID>>8; tcpQuery[1]=tcpQueryID; dnsFailure(tcpQuery,tcpGot);
+      tcpQuery[0]=tcpQueryID>>8; tcpQuery[1]=tcpQueryID; dnsFailure(tcpQuery);
       ++dnsTimeouts; tcpDnsReply(tcpQuery,dnsQuestionEnd(tcpQuery,tcpGot));
     }
   }
@@ -659,7 +575,8 @@ static void handleTcpDns() {
 // WebServer 的 multipart 上传仍同步执行；每个分块后主动服务 DNS 和面板，
 // 避免整段 OTA / 规则上传期间完全停止解析。
 static void serviceBackgroundIo() {
-  if (WiFi.status() == WL_CONNECTED) {
+  trackerServiceClock(millis());
+  if (networkStarted && WiFi.status() == WL_CONNECTED) {
     handleDns();
     pollUpstream(dnsBuf, sizeof(dnsBuf));
     handleTcpDns();
@@ -694,7 +611,9 @@ static void genRandomPassword() {
   authToken="";
   for(int i=0;i<4;++i) { char h[9]; snprintf(h,sizeof(h),"%08lx",(unsigned long)esp_random()); authToken+=h; }
 }
-static bool saveAuth();
+static bool saveAuth(const String& password) {
+  return writeConfig("/auth.cfg","/auth.cfg.tmp",password,authToken);
+}
 static void loadAuth() {
   File f = LittleFS.open("/auth.cfg", "r");
   if (f) {
@@ -703,11 +622,12 @@ static void loadAuth() {
     f.close();
   }
   if (authPassword.length() && authToken.length()<32) {
-    authToken=""; for(int i=0;i<4;++i) { char h[9]; snprintf(h,sizeof(h),"%08lx",(unsigned long)esp_random()); authToken+=h; } saveAuth();
+    authToken=""; for(int i=0;i<4;++i) { char h[9]; snprintf(h,sizeof(h),"%08lx",(unsigned long)esp_random()); authToken+=h; }
+    if(!saveAuth(authPassword)) Serial.println("[AUTH] 令牌保存失败");
   }
   if (authPassword.length() == 0) {
     genRandomPassword();
-    if(!saveAuth()) Serial.println("[AUTH] 凭据保存失败，本次密码仅在当前启动有效");
+    if(!saveAuth(authPassword)) Serial.println("[AUTH] 凭据保存失败，本次密码仅在当前启动有效");
     Serial.printf("[AUTH] 已创建管理员，用户名 admin，密码 %s\n",authPassword.c_str());
   } else {
     // 有意每次开机都打印 admin 账号密码。控制台有 Basic Auth 把守，
@@ -728,26 +648,7 @@ static void requireAuth() {
   web.send(401, "text/plain", "auth required");
 }
 
-// 把管理员密码与 CSRF token 持久化到 /auth.cfg（第 1 行为密码，
-// 第 2 行为 token）。用户在控制台里修改密码时调用，让新密码在
-// 重启后依然有效。
-static bool saveAuth() { return writeConfig("/auth.cfg",authPassword+"\n"+authToken+"\n"); }
-
 // ---- web 服务器 ----
-static String macStr(const uint8_t* m) {
-  char s[18]; snprintf(s, sizeof(s), "%02x:%02x:%02x:%02x:%02x:%02x", m[0],m[1],m[2],m[3],m[4],m[5]);
-  return String(s);
-}
-static String jesc(const String& s) {
-  String o;
-  for (unsigned char ch : s) {
-    if (ch == '"' || ch == '\\') o += '\\';
-    if (ch < 32) { char b[7]; snprintf(b,sizeof(b),"\\u%04x",ch); o+=b; }
-    else o += char(ch);
-  }
-  return o;
-}
-
 // 设备处于 AP 模式、等待 WiFi 凭据时为 true。仪表盘有 Basic Auth
 // 保护，但没有网络的设备无法通过已知地址访问到，因此配网页面
 // 必须保持开放。
@@ -777,69 +678,78 @@ border-radius:10px;padding:12px;cursor:pointer}
 static void handleRoot() {
   if (portalMode) { servePortal(); return; }
   if (!checkAuth()) { requireAuth(); return; }
-  if (web.header("If-None-Match") == DASHBOARD_ETAG) { web.send(304); return; }
-  web.sendHeader("Cache-Control", "max-age=3600");
+  web.sendHeader("Cache-Control", "no-cache");
   web.sendHeader("ETag", DASHBOARD_ETAG);
+  if (web.header("If-None-Match") == DASHBOARD_ETAG) { web.send(304); return; }
   web.send_P(200, "text/html", PAGE);
 }
 
+static uint32_t freeFsBytes() {
+  if(!fsReady) return 0;
+  size_t total=LittleFS.totalBytes(),used=LittleFS.usedBytes();
+  return total>used ? total-used : 0;
+}
 static void handleStats() {
-  if (!checkAuth()) { requireAuth(); return; }
-  uint32_t up = deviceUptimeSec();
-  char ut[24];
-  snprintf(ut, sizeof(ut), "%lud %luh %lum", up/86400, (up%86400)/3600, (up%3600)/60);
-  String bloomStr = bloomFilter ? (String(bloomBits / 8 / 1024) + " KB") : String("off");
-
-  // 通过拼接一百多个小片段构建（96 个客户端加 200 个自定义域名时
-  // 体积可达约 17 KB）。用这种方式增长 String 会反复重新分配并拷贝，
-  // 恰是造成 ESP32 堆碎片化的那种折腾。改为按实际计数一次性
-  // 预留好容量。
-  size_t est = 1400 + (size_t)numClients * 96 + (size_t)numCustom * 34 +
-               (size_t)TOPN_SLOTS * 48 + (size_t)HIST_SLOTS * 8;
-  String j;
-  j.reserve(est);
-  j = "{\"ip\":\"" + WiFi.localIP().toString() + "\",\"blocked\":" + totalBlocked +
-             ",\"allowed\":" + totalAllowed + ",\"todayBlocked\":" + trackerTodayBlocked() +
-             ",\"todayAllowed\":" + trackerTodayTotal() + ",\"domains\":" + numHashes +
-             ",\"rssi\":" + WiFi.RSSI() + ",\"temp\":" + String(temperatureRead(), 1) +
-             ",\"heap\":" + ESP.getFreeHeap() + ",\"uptime\":\"" + ut + "\"" +
-             ",\"bloom\":\"" + jesc(bloomStr) + "\",\"pending\":" + pendingCount +
-             ",\"wifi\":\"" + jesc(WiFi.SSID()) + "\"" +
-             ",\"token\":\"" + jesc(authToken) + "\"" +
-             ",\"upurl\":\"" + jesc(updateUrl) + "\",\"upiv\":" + updateIntervalH +
-             ",\"upstat\":\"" + jesc(updateStatus) + "\",\"top\":[";
-
-  TopEntry t[TOPN_SLOTS];
-  trackerGetTop(t, TOPN_SLOTS);
-  for (int i = 0; i < TOPN_SLOTS; i++) {
-    if (!t[i].domain[0]) continue;
-    j += (i ? "," : "");
-    j += "{\"d\":\"" + jesc(String(t[i].domain)) + "\",\"n\":" + t[i].count + ",\"error\":" + t[i].error + "}";
+  if(!checkAuth()) { requireAuth(); return; }
+  web.sendHeader("Cache-Control","no-store");
+  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  web.send(200,"application/json","");
+  JsonStream<WebServer> j(web);
+  char temp[32];
+  j.raw("{\"ip\":"); j.quoted(WiFi.localIP().toString().c_str());
+  j.number("blocked",trackerAllTimeBlocked()); j.number("allowed",trackerAllTimeAllowed());
+  j.number("todayBlocked",trackerTodayBlocked()); j.number("todayAllowed",trackerTodayAllowed());
+  j.number("domains",rules.numHashes);
+  snprintf(temp,sizeof(temp),"%ld",(long)WiFi.RSSI()); j.key("rssi"); j.raw(temp);
+  float degrees=temperatureRead();
+  snprintf(temp,sizeof(temp),"%.1f",degrees);
+  j.key("temp"); j.raw(isfinite(degrees)?temp:"null");
+  j.number("heap",ESP.getFreeHeap());
+  unsigned long up=deviceUptimeSec();
+  snprintf(temp,sizeof(temp),"%lud %luh %lum",up/86400,(up%86400)/3600,(up%3600)/60);
+  j.text("uptime",temp);
+  snprintf(temp,sizeof(temp),"%lu KB",(unsigned long)(rules.bloomBits/8192));
+  j.text("bloom",rules.bloomFilter?temp:"off"); j.number("pending",pendingCount);
+  j.text("wifi",WiFi.SSID().c_str()); j.text("token",authToken.c_str());
+  j.text("upurl",updateUrl.c_str()); j.number("upiv",updateIntervalH); j.text("upstat",updateStatus.c_str());
+  TopEntry top[TOPN_SLOTS];
+  trackerGetTop(top,TOPN_SLOTS);
+  j.raw(",\"top\":[");
+  for(int i=0;i<TOPN_SLOTS && top[i].domain[0];++i) {
+    if(i) j.raw(",");
+    j.raw("{\"d\":"); j.quoted(top[i].domain);
+    j.number("n",top[i].count); j.number("error",top[i].error); j.raw("}");
   }
-  j += "],\"dnsPrimary\":\""+dnsPrimary.toString()+"\",\"dnsSecondary\":\""+dnsSecondary.toString()+"\"";
-  j += ",\"cacheHits\":"+String(dnsCache.hits)+",\"cacheMisses\":"+String(dnsCache.misses);
-  j += ",\"dnsRetries\":"+String(dnsRetries)+",\"dnsTimeouts\":"+String(dnsTimeouts)+",\"dnsRejected\":"+String(dnsRejected);
-  j += ",\"panel\":\""+String(epdStatus())+"\",\"panelError\":\""+String(epdError())+"\",\"panelFaults\":"+String(epdFaults());
-  j += ",\"panelRows\":"+String(epdRowsSent())+",\"maxLoopUs\":"+String(maxLoopUs);
-  j += ",\"updateBytes\":"+String(transferBytes.load())+",\"updateTotal\":"+String(transferTotal.load());
-  j += ",\"otaStatus\":\""+jesc(otaStatus)+"\",\"otaBytes\":"+String(otaBytes)+",\"otaTotal\":"+String(otaExpected);
+  j.raw("]");
+  j.text("dnsPrimary",dnsPrimary.toString().c_str()); j.text("dnsSecondary",dnsSecondary.toString().c_str());
+  j.flag("dnsReady",networkStarted); j.number("dnsBindFailures",dnsBindFailures);
+  j.number("cacheHits",dnsCache.hits); j.number("cacheMisses",dnsCache.misses);
+  j.number("ruleCacheHits",rules.cache.hits); j.number("ruleSearches",rules.cache.searches);
+  j.number("ruleReadErrors",rules.cache.errors);
+  j.number("dnsRetries",dnsRetries); j.number("dnsTimeouts",dnsTimeouts); j.number("dnsRejected",dnsRejected);
+  j.text("panel",epdStatus()); j.text("panelError",epdError()); j.number("panelFaults",epdFaults());
+  j.number("panelRows",epdRowsSent()); j.number("maxLoopUs",maxLoopUs);
+  j.number("updateBytes",transferBytes.load()); j.number("updateTotal",transferTotal.load());
+  j.text("otaStatus",otaStatus.c_str()); j.number("otaBytes",otaBytes); j.number("otaTotal",otaExpected);
   const esp_partition_t* slot=esp_ota_get_next_update_partition(nullptr);
-  j += ",\"otaCapacity\":"+String(slot?slot->size:0)+",\"fsFree\":"+String(LittleFS.totalBytes()-LittleFS.usedBytes());
-  j += ",\"caConfigured\":"+String(LittleFS.exists(CA_PATH)?"true":"false")+",\"hours\":[";
-  for (int i = 0; i < HIST_SLOTS; i++) { j += (i ? "," : ""); j += String(trackerHourBlocked(i)); }
-  j += "],\"clients\":[";
-
-  for (int i = 0; i < numClients; i++) {
-    Dev& c = clients[i]; IPAddress ip(c.ip);
-    j += (i ? "," : "");
-    j += "{\"ip\":\"" + ip.toString() + "\",\"mac\":\"" + macStr(c.mac) +
-         "\",\"blocked\":" + c.blocked + ",\"allowed\":" + c.allowed +
-         ",\"banned\":" + (c.banned ? "true" : "false") + "}";
+  j.number("otaCapacity",slot?slot->size:0); j.flag("fsReady",fsReady); j.number("fsFree",freeFsBytes());
+  j.flag("caConfigured",fsReady && LittleFS.exists(CA_PATH));
+  j.raw(",\"hours\":[");
+  for(int i=0;i<HIST_SLOTS;++i) { if(i) j.raw(","); j.value(trackerHourBlocked(i)); }
+  j.raw("],\"clients\":[");
+  for(int i=0;i<numClients;++i) {
+    const Dev& c=clients[i];
+    if(i) j.raw(",");
+    j.raw("{\"ip\":"); j.quoted(IPAddress(c.ip).toString().c_str());
+    const uint8_t* m=c.mac;
+    snprintf(temp,sizeof(temp),"%02x:%02x:%02x:%02x:%02x:%02x",m[0],m[1],m[2],m[3],m[4],m[5]);
+    j.text("mac",temp); j.number("blocked",c.blocked); j.number("allowed",c.allowed);
+    j.flag("banned",c.banned); j.raw("}");
   }
-  j += "],\"custom\":[";
-  for (int i = 0; i < numCustom; i++) { j += (i ? "," : ""); j += "\"" + jesc(customDom[i]) + "\""; }
-  j += "]}";
-  web.send(200, "application/json", j);
+  j.raw("],\"custom\":[");
+  for(int i=0;i<numCustom;++i) { if(i) j.raw(","); j.quoted(customDom[i].c_str()); }
+  j.raw("]}");
+  j.finish();
 }
 
 // 强制面板重绘，让屏幕能够按需刷新，而不必干等刷新间隔结束。
@@ -855,21 +765,18 @@ static void handleBan() {
   if (!checkAuth()) { requireAuth(); return; }
   if (!checkToken()) { web.send(403, "text/plain", "bad token"); return; }
   IPAddress ip;
-  if (ip.fromString(web.arg("ip"))) {
-    uint32_t ipraw = (uint32_t)ip;
-    Dev* c = getClient(ipraw);
-    if (c) {
-      bool next=!c->banned;
-      if(next && !addBannedIP(ipraw)) { web.send(409,"text/plain; charset=utf-8","封禁列表已满"); return; }
-      if(!next) removeBannedIP(ipraw);
-      c->banned=next;
-      dnsCache.clear();
-      if(!saveBanned()) {
-        loadBanned(); for(int i=0;i<numClients;++i) clients[i].banned=isBannedIP(clients[i].ip);
-        web.send(500,"text/plain; charset=utf-8","封禁配置保存失败"); return;
-      }
-    }
-  }
+  if(!ip.fromString(web.arg("ip"))) { web.send(400,"text/plain; charset=utf-8","IP 地址无效"); return; }
+  uint32_t raw=uint32_t(ip), candidate[MAX_BAN];
+  int count=0;
+  for(int i=0;i<numBanned;++i) if(bannedIP[i]!=raw) candidate[count++]=bannedIP[i];
+  bool ban=count==numBanned;
+  if(ban && count==MAX_BAN) { web.send(409,"text/plain; charset=utf-8","封禁列表已满"); return; }
+  if(ban) candidate[count++]=raw;
+  if(!saveBanned(candidate,count)) { web.send(500,"text/plain; charset=utf-8","封禁配置保存失败"); return; }
+  memcpy(bannedIP,candidate,size_t(count)*sizeof(uint32_t));
+  numBanned=count;
+  getClient(raw)->banned=ban;
+  dnsCache.clear();
   web.send(200, "text/plain", "ok");
 }
 static void handleAddBlock() {
@@ -888,7 +795,6 @@ static void handleUnblock() {
 // 该 URL 必须返回一个已经是本固件二进制格式的文件，因此实际上它
 // 指向用户托管在某处的一份 blocklist.bin 副本。通过控制台上传
 // .bin 文件则覆盖其余情况。
-static bool saveUpdateCfg() { return writeConfig("/update.cfg",updateUrl+"\n"+String(updateIntervalH)+"\n"); }
 static void loadUpdateCfg() {
   File f = LittleFS.open("/update.cfg", "r");
   if (!f) return;
@@ -909,9 +815,9 @@ static void handleSetUpdate() {
   if(url.length()>1024 || (url.length() && !url.startsWith("http://") && !url.startsWith("https://"))) { web.send(400,"text/plain; charset=utf-8","URL 无效"); return; }
   long iv = web.arg("iv").toInt();
   if(iv<0 || iv>720) { web.send(400,"text/plain; charset=utf-8","间隔必须为 0..720 小时"); return; }
-  String oldUrl=updateUrl; uint32_t oldInterval=updateIntervalH;
-  updateUrl=url; updateIntervalH = (uint32_t)iv;
-  if(!saveUpdateCfg()) { updateUrl=oldUrl; updateIntervalH=oldInterval; web.send(500,"text/plain; charset=utf-8","更新配置保存失败"); return; }
+  if(!writeConfig("/update.cfg","/update.cfg.tmp",url,String(iv))) { web.send(500,"text/plain; charset=utf-8","更新配置保存失败"); return; }
+  updateUrl=std::move(url); updateIntervalH=uint32_t(iv);
+  autoUpdate.reset(millis());
   web.send(200, "text/plain", "ok");
 }
 
@@ -926,7 +832,8 @@ static void handleSetWifi() {
   if(ssid.length()>32 || pass.length()>63 || ssid.indexOf('\n')>=0 || pass.indexOf('\n')>=0 || ssid.indexOf('\r')>=0 || pass.indexOf('\r')>=0) {
     web.send(400,"text/plain; charset=utf-8","WiFi 配置无效"); return;
   }
-  if(!writeConfig("/wifi.cfg",ssid+"\n"+pass+"\n")) { web.send(500,"text/plain; charset=utf-8","WiFi 配置写入失败"); return; }
+  if(updateOwner!=UpdateOwner::None || restartAt) { web.send(409,"text/plain; charset=utf-8","正在更新或准备重启，请稍后修改网络"); return; }
+  if(!writeConfig("/wifi.cfg","/wifi.cfg.tmp",ssid,pass)) { web.send(500,"text/plain; charset=utf-8","WiFi 配置写入失败"); return; }
   web.send(200,"text/plain; charset=utf-8","已保存，即将重启"); restartAt=millis()+700;
 }
 
@@ -943,7 +850,7 @@ static void handleSetPass() {
     web.send(400, "text/plain", "length");
     return;
   }
-  // 保持 /auth.cfg 恰好是一行有效内容：读取时按行拆分，换行符会
+  // 保持 /auth.cfg 第一行恰好是密码：读取时按行拆分，换行符会
   // 把密码切断，首尾空白则会被裁掉。不含空格的可打印 ASCII 字符
   // 能把两个问题都避开。
   for (size_t i = 0; i < np.length(); i++) {
@@ -957,37 +864,19 @@ static void handleSetPass() {
     web.send(400, "text/plain", "same");
     return;
   }
-  String previous=authPassword; authPassword=np;
-  if(!saveAuth()) { authPassword=previous; web.send(500,"text/plain; charset=utf-8","密码保存失败，旧密码仍有效"); return; }
-  LOG("[AUTH] admin password changed, user admin password %s\n", authPassword.c_str());
+  if(!saveAuth(np)) { web.send(500,"text/plain; charset=utf-8","密码保存失败，旧密码仍有效"); return; }
+  authPassword=std::move(np);
+  LOGN("[AUTH] 管理员密码已更新");
   web.send(200, "text/plain", "ok");
 }
 // ---- 黑名单（blocklist.bin）加载 ----
-static uint32_t readLe32(const uint8_t* p) {
-  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
-         (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-}
-
-static bool readBlocklistHeader(File& f, uint32_t& count, uint32_t& bits, uint8_t& k) {
-  uint8_t hdr[BL_HEADER_SIZE];
-  if (!f || f.read(hdr, sizeof(hdr)) != sizeof(hdr) ||
-      memcmp(hdr, BL_MAGIC, sizeof(BL_MAGIC)) != 0 ||
-      hdr[4] != BL_VERSION || hdr[5] != HASH_BYTES) return false;
-  count = readLe32(hdr + 6);
-  bits = readLe32(hdr + 10);
-  k = hdr[14];
-  const uint64_t bloomBytes = (uint64_t(bits) + 7) / 8;
-  const uint64_t expected = BL_HEADER_SIZE + bloomBytes + uint64_t(count) * HASH_BYTES;
-  return count > 0 && (bits == 0 || (k > 0 && k <= 32)) && expected == f.size();
-}
-
 static bool loadBlocklist() {
-  hashLookupCache.clear();
+  rules.cache.clear();
   if (blocklist) blocklist.close();
-  free(bloomFilter);
-  bloomFilter = nullptr;
-  numHashes = hashTableOffset = bloomBits = 0;
-  bloomK = 0;
+  free(rules.bloomFilter);
+  rules.bloomFilter = nullptr;
+  rules.numHashes = rules.hashTableOffset = rules.bloomBits = 0;
+  rules.bloomK = 0;
   blocklist = LittleFS.open(BLOCKLIST_PATH, "r");
   uint32_t count, bits;
   uint8_t k;
@@ -996,33 +885,33 @@ static bool loadBlocklist() {
     if (blocklist) blocklist.close();
     return false;
   }
-  numHashes = count;
-  bloomBits = bits;
-  bloomK = k;
-  const uint32_t bloomBytes = (uint64_t(bloomBits) + 7) / 8;
-  if (bloomBits > 0) {
+  rules.numHashes = count;
+  rules.bloomBits = bits;
+  rules.bloomK = k;
+  const uint32_t bloomBytes = (uint64_t(rules.bloomBits) + 7) / 8;
+  if (rules.bloomBits > 0) {
     // 128 KB 的随机寻址表：放 PSRAM 才是正解。DRAM 总共只有
     // 176 KB，而 WiFi 就要占去大半。
     // 有意只允许 PSRAM。若回退到 DRAM，等于从 WiFi、lwIP 与 web
     // 服务器共享的 176 KB 内部内存池里再抽走 128 KB，网络栈一起来
     // 设备就会 panic。
-    bloomFilter = (uint8_t*)heap_caps_malloc(bloomBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (bloomFilter) {
-      uint32_t rd = blocklist.read(bloomFilter, bloomBytes);
-      if (rd != bloomBytes) { free(bloomFilter); bloomFilter = nullptr; }
+    rules.bloomFilter = (uint8_t*)heap_caps_malloc(bloomBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (rules.bloomFilter) {
+      uint32_t rd = blocklist.read(rules.bloomFilter, bloomBytes);
+      if (rd != bloomBytes) { free(rules.bloomFilter); rules.bloomFilter = nullptr; }
     }
-    if (!bloomFilter) {
+    if (!rules.bloomFilter) {
       // 预过滤器没有容身之处了：此后每次查询都直接落到 flash，
-      // 慢一些但结果仍然正确。bloomMayContain() 会放行（fail open）。
+      // 慢一些但结果仍然正确。所有候选都要查主表。
       LOG("[BL] bloom %u KB not in PSRAM - flash-only lookup\n",
           (unsigned)(bloomBytes >> 10));
     }
   }
   // 无论 Bloom 过滤器是否成功在 RAM 中留有副本，哈希表都位于
   // 它之后，因此这个偏移量从不依赖那次分配的结果。
-  hashTableOffset = BL_HEADER_SIZE + bloomBytes;
-  LOG("[BL] %u domains, bloom %u KB\n", numHashes, bloomFilter ? bloomBytes / 1024 : 0);
-  return numHashes > 0;
+  rules.hashTableOffset = BL_HEADER_SIZE + bloomBytes;
+  LOG("[BL] %u domains, bloom %u KB\n", rules.numHashes, rules.bloomFilter ? bloomBytes / 1024 : 0);
+  return rules.numHashes > 0;
 }
 
 // 先校验临时文件；LittleFS rename 会替换目标，无需先删除旧列表。
@@ -1030,7 +919,7 @@ static bool installStagedBlocklist() {
   File candidate = LittleFS.open(BLOCKLIST_TMP, "r");
   uint32_t count, bits;
   uint8_t k;
-  const bool valid = readBlocklistHeader(candidate, count, bits, k);
+  const bool valid = readBlocklistHeader(candidate, count, bits, k) && candidate.size()==transferBytes.load();
   if (candidate) candidate.close();
   if (!valid) {
     LittleFS.remove(BLOCKLIST_TMP);
@@ -1097,15 +986,9 @@ static bool parseDownloadUrl(const String& url,String& host,String& path,uint16_
   if(path[0]=='?') path="/"+path;
   return path.indexOf('#')<0;
 }
-static void downloadTask(void* arg) {
-  DownloadJob* job=static_cast<DownloadJob*>(arg);
-  DownloadResult result{};
-  WiFiClient plain; WiFiClientSecure secure;
-  String host,path; uint16_t port=0; bool https=false;
-  bool parsed=parseDownloadUrl(job->url,host,path,port,https);
-  if(https) { secure.setCACert(job->ca.c_str()); secure.setHandshakeTimeout(10); }
-  WiFiClient& client=https?static_cast<WiFiClient&>(secure):plain;
-  bool connected=parsed && !cancelDownload.load() && client.connect(host.c_str(),port,5000);
+static void receiveBlocklist(WiFiClient& client,const String& host,const String& path,
+                             uint16_t port,uint32_t capacity,DownloadResult& result) {
+  bool connected=!cancelDownload.load() && client.connect(host.c_str(),port,5000);
   if(!connected) snprintf(result.message,sizeof(result.message),"连接失败，请检查 URL、网络、CA 与时间");
   else {
     client.setTimeout(5);
@@ -1116,19 +999,45 @@ static void downloadTask(void* arg) {
       File tmp=LittleFS.open(BLOCKLIST_TMP,"w");
       if(!tmp) snprintf(result.message,sizeof(result.message),"无法写入临时文件");
       else {
-        DownloadIO io(client,tmp,job->capacity); HttpReader<DownloadIO> reader(io);
+        DownloadIO io(client,tmp,capacity); HttpReader<DownloadIO> reader(io);
         result.staged=reader.run() && !io.failed && !cancelDownload.load() && transferBytes.load()>=BL_HEADER_SIZE;
         tmp.flush(); tmp.close();
         snprintf(result.message,sizeof(result.message),"%s",result.staged?"下载完成，等待校验安装":"HTTP 响应无效、空间不足、传输中断或超时");
       }
     }
   }
-  client.stop(); delete job;
+  client.stop();
+}
+static void runDownload(const DownloadJob& job,DownloadResult& result) {
+  String host,path;
+  uint16_t port=0;
+  bool https=false;
+  if(!parseDownloadUrl(job.url,host,path,port,https)) {
+    snprintf(result.message,sizeof(result.message),"URL 无效");
+    return;
+  }
+  if(https) {
+    WiFiClientSecure client;
+    client.setCACert(job.ca.c_str());
+    client.setHandshakeTimeout(10);
+    receiveBlocklist(client,host,path,port,job.capacity,result);
+  } else {
+    WiFiClient client;
+    receiveBlocklist(client,host,path,port,job.capacity,result);
+  }
+}
+static void downloadTask(void* arg) {
+  DownloadJob* job=static_cast<DownloadJob*>(arg);
+  DownloadResult result{};
+  // vTaskDelete 不会展开 C++ 调用栈。先析构客户端，再释放它引用的 CA。
+  runDownload(*job,result);
+  delete job;
   if(!result.staged) LittleFS.remove(BLOCKLIST_TMP);
   xQueueOverwrite(downloadQueue,&result); vTaskDelete(nullptr);
 }
-static bool fetchBlocklist(String url) {
-  if(updateOwner!=UpdateOwner::None || WiFi.status()!=WL_CONNECTED || !downloadQueue) return false;
+static bool fetchBlocklist(const String& url) {
+  if(updateOwner!=UpdateOwner::None || restartAt) return false;
+  if(!fsReady || !downloadQueue || WiFi.status()!=WL_CONNECTED) { updateStatus="文件系统、下载队列或网络未就绪"; return false; }
   bool https=url.startsWith("https://");
   if(!https && !url.startsWith("http://")) { updateStatus="URL 无效"; return false; }
   String ca;
@@ -1136,13 +1045,14 @@ static bool fetchBlocklist(String url) {
     if(time(nullptr)<1700000000) { updateStatus="HTTPS 需要先完成 NTP 对时"; return false; }
     File f=LittleFS.open(CA_PATH,"r");
     if(!f || f.size()>8192) { if(f) f.close(); updateStatus="HTTPS 需要配置 PEM CA"; return false; }
+    size_t length=f.size();
     ca=f.readString(); f.close();
-    if(!ca.length()) { updateStatus="HTTPS CA 为空"; return false; }
+    if(!length || ca.length()!=length) { updateStatus="HTTPS CA 为空或读取不完整"; return false; }
   }
-  uint32_t freeSpace=LittleFS.totalBytes()-LittleFS.usedBytes();
+  uint32_t freeSpace=freeFsBytes();
   if(freeSpace<=8192) { updateStatus="临时文件空间不足"; return false; }
-  DownloadJob* job=new(std::nothrow) DownloadJob{url,ca,freeSpace-8192};
-  if(!job) { updateStatus="下载任务内存不足"; return false; }
+  DownloadJob* job=new(std::nothrow) DownloadJob{url,std::move(ca),freeSpace-8192};
+  if(!job || job->url.length()!=url.length()) { delete job; updateStatus="下载任务内存不足"; return false; }
   updateOwner=UpdateOwner::Remote; transferBytes=0; transferTotal=0; cancelDownload=false; transferStarted=millis();
   updateStatus="后台下载中";
   if(xTaskCreate(downloadTask,"blocklist",12288,job,1,nullptr)!=pdPASS) {
@@ -1163,7 +1073,9 @@ static void serviceDownload() {
 static void handleFetchNow() {
   if(!checkAuth()) { requireAuth(); return; }
   if(!checkToken()) { web.send(403,"text/plain","bad token"); return; }
+  if(updateOwner!=UpdateOwner::None || restartAt) { web.send(409,"text/plain; charset=utf-8","正在更新或准备重启"); return; }
   bool started=fetchBlocklist(updateUrl);
+  if(started) autoUpdate.reset(millis());
   web.send(started?202:409,"text/plain; charset=utf-8",started?"已开始后台下载":updateStatus);
 }
 static void handleSetCA() {
@@ -1176,10 +1088,9 @@ static void handleSetCA() {
   int parsed=mbedtls_x509_crt_parse(&chain,(const unsigned char*)pem.c_str(),pem.length()+1);
   mbedtls_x509_crt_free(&chain);
   if(parsed!=0) { web.send(400,"text/plain; charset=utf-8","无法解析 PEM CA"); return; }
-  File f=LittleFS.open("/blocklist-ca.tmp","w");
-  bool ok=f && f.print(pem)==pem.length(); if(f) f.close();
-  ok=ok && LittleFS.rename("/blocklist-ca.tmp",CA_PATH);
-  if(!ok) LittleFS.remove("/blocklist-ca.tmp");
+  bool ok=fsReady && replaceFile(CA_PATH,"/blocklist-ca.tmp",pem.length(),[&](File& f){
+    return f.print(pem)==pem.length();
+  });
   web.send(ok?200:500,"text/plain; charset=utf-8",ok?"CA 已保存":"CA 写入失败");
 }
 // ---- 配网门户（AP 模式）----
@@ -1263,7 +1174,7 @@ static void handleBlocklistUpload() {
     blocklistUploadOk=false;
     if(!checkAuth() || !checkToken()) { updateStatus="认证或 CSRF 校验失败"; return; }
     if(updateOwner!=UpdateOwner::None || restartAt) { updateStatus="另一项更新正在进行"; return; }
-    uint32_t available=LittleFS.totalBytes()-LittleFS.usedBytes();
+    uint32_t available=freeFsBytes();
     long expected=web.arg("size").toInt();
     if(expected<BL_HEADER_SIZE || available<=8192 || uint32_t(expected)>available-8192) { updateStatus="规则长度无效或临时空间不足"; return; }
     transferTotal=expected; transferBytes=0; uploadStarted=millis();
@@ -1304,7 +1215,7 @@ static bool isPlaceholderSecret(const char* s) {
   return !s || !*s || strcmp(s, "your-ssid") == 0 || strcmp(s, "your-password") == 0;
 }
 
-static bool connectWifi(uint32_t timeoutMs) {
+static bool connectWifi() {
   String ssid, pass;
   const char* source = nullptr;
 
@@ -1339,11 +1250,11 @@ static bool connectWifi(uint32_t timeoutMs) {
     LOG("[WIFI] no /wifi.cfg, trying the NVS network '%s'\n", (const char*)stored.sta.ssid);
     WiFi.begin();
   }
-  (void)timeoutMs;
   digitalWrite(PIN_LED,LOW);
   return true; // 只表示连接已启动，成功由 serviceWifi() 的 WL_CONNECTED 边沿判定。
 }
-static bool wifiConnecting=false, networkStarted=false, wifiEverConnected=false;
+static bool wifiConnecting=false, wifiEverConnected=false, bindingFailed=false;
+static uint32_t lastBindFailure=0;
 static uint32_t wifiStarted=0, wifiNextTry=0;
 static uint8_t wifiFailures=0;
 static void stopDnsNetwork() {
@@ -1353,23 +1264,29 @@ static void stopDnsNetwork() {
 }
 static void beginWifiAttempt() {
   WiFi.disconnect(false,false);
-  if(!connectWifi(WIFI_TIMEOUT)) { startConfigPortal(); return; }
+  if(!connectWifi()) { startConfigPortal(); return; }
   wifiConnecting=true; wifiStarted=millis();
 }
 static void serviceWifi() {
   uint32_t now=millis();
   if(portalMode) {
     wifiConnecting=false;
+    bindingFailed=false;
     if(networkStarted) stopDnsNetwork();
     return;
   }
   if(WiFi.status()==WL_CONNECTED) {
     wifiConnecting=false; wifiFailures=0; wifiEverConnected=true;
     if(!networkStarted) {
+      if(bindingFailed && now-lastBindFailure<3000) return;
       if(dnsPrimary==WiFi.localIP()) dnsPrimary=IPAddress(9,9,9,9);
       if(dnsSecondary==WiFi.localIP()) dnsSecondary=IPAddress(1,1,1,1);
-      dnsServer.begin(DNS_PORT); upstream.begin(0); tcpUpstream.begin(0);
-      tcpDnsServer.begin(); tcpDnsServer.setNoDelay(true);
+      if(!startDnsSockets(dnsServer,upstream,tcpUpstream,tcpDnsServer,DNS_PORT)) {
+        ++dnsBindFailures; bindingFailed=true; lastBindFailure=now;
+        LOGN("[DNS] 套接字初始化失败，3 秒后重试");
+        return;
+      }
+      bindingFailed=false;
       configTime(NTP_UTC_OFFSET,0,"pool.ntp.org","time.nist.gov");
       MDNS.begin(DNS_HOSTNAME); MDNS.addService("http","tcp",80);
       networkStarted=true; lastDnsActivityMs=now; pendingRefresh=true;
@@ -1377,7 +1294,10 @@ static void serviceWifi() {
     }
     digitalWrite(PIN_LED,LOW); return;
   }
-  if(networkStarted) { stopDnsNetwork(); wifiNextTry=now+LIVE_WIFI_RETRY_MS; }
+  if(networkStarted || bindingFailed) {
+    if(networkStarted) stopDnsNetwork();
+    bindingFailed=false;wifiNextTry=now+LIVE_WIFI_RETRY_MS;
+  }
   if(wifiConnecting) {
     digitalWrite(PIN_LED,(now/500)%2);
     if(now-wifiStarted>=WIFI_TIMEOUT) {
@@ -1407,22 +1327,19 @@ static void handleSetDns() {
   if(!a.fromString(web.arg("primary")) || !b.fromString(web.arg("secondary")) || !usableDnsIP(a) || !usableDnsIP(b)) {
     web.send(400,"text/plain; charset=utf-8","请输入非本机、非回环的有效 IPv4 上游"); return;
   }
-  File f=LittleFS.open("/dns.tmp","w");
-  bool ok=f && f.println(a.toString())==a.toString().length()+2 && f.println(b.toString())==b.toString().length()+2;
-  if(f) f.close(); ok=ok && LittleFS.rename("/dns.tmp","/dns.cfg");
-  if(!ok) { LittleFS.remove("/dns.tmp"); web.send(500,"text/plain; charset=utf-8","DNS 配置写入失败"); return; }
+  const String primary=a.toString(), secondary=b.toString();
+  if(!primary.length() || !secondary.length() || !writeConfig("/dns.cfg","/dns.tmp",primary,secondary)) { web.send(500,"text/plain; charset=utf-8","DNS 配置写入失败"); return; }
   dnsPrimary=a; dnsSecondary=b; dnsCache.clear();
   for(auto& p:pending) p.active=false; pendingCount=0; tcpDnsReset();
   web.send(200,"text/plain; charset=utf-8","上游已保存；旧待处理查询需客户端重试");
 }
 // ---- setup / loop ----
 static uint32_t lastDashMs = 0;
-static uint32_t lastPeriodicPullMs = 0;
 
 void setup() {
   Serial.begin(115200);
   g_bootReason = (uint8_t)esp_reset_reason();
-  g_bootMillis = millis();
+  bootUs=esp_timer_get_time();
   // 这块板子唯一的控制台是原生 USB 端口，而 TinyUSB 会丢弃主机
   // 挂载 CDC 之前写入的所有内容。稍微等它一会儿（有上限，纯电池
   // 启动时不会被拖住）。
@@ -1435,15 +1352,14 @@ void setup() {
   pinMode(PIN_LED, OUTPUT);
   pinMode(PIN_CFG_BTN, INPUT_PULLUP);
 
-
-  // 先尝试不格式化直接挂载：LittleFS.begin(true) 只要挂载失败就会
-  // 格式化，那会无声无息地擦掉刚烧录好的黑名单。
-  if (!LittleFS.begin(false, "/littlefs", 10, LFS_PARTITION)) {
-    LOGN("[FS] mount failed - formatting");
-    if (!LittleFS.begin(true, "/littlefs", 10, LFS_PARTITION))
-      LOGN("[FS] format failed - no persistence this boot");
+  // 常规启动不格式化。空白设备请按 GUIDE.md 首次部署 LittleFS。
+  fsReady=LittleFS.begin(false,"/littlefs",10,LFS_PARTITION);
+  if(!fsReady) {
+    Serial.println("[FS] 挂载失败，保留原分区，本次配置无法保存");
+  } else if(LittleFS.exists(BLOCKLIST_TMP) && !LittleFS.remove(BLOCKLIST_TMP)) {
+    Serial.println("[FS] 无法清理上次中断的临时名单");
   }
-  LOG("[FS] mounted total=%u used=%u heap=%u\n", (unsigned)LittleFS.totalBytes(),
+  LOG("[FS] storage total=%u used=%u heap=%u\n", (unsigned)LittleFS.totalBytes(),
       (unsigned)LittleFS.usedBytes(), (unsigned)ESP.getFreeHeap());
   Serial.flush();
 
@@ -1462,8 +1378,8 @@ void setup() {
   Serial.flush();
 
   loadBlocklist();
-  LOG("[BL] step done hashes=%u bloom=%u heap=%u psram=%u\n", (unsigned)numHashes,
-      (unsigned)(bloomFilter != nullptr), (unsigned)ESP.getFreeHeap(),
+  LOG("[BL] step done hashes=%u bloom=%u heap=%u psram=%u\n", (unsigned)rules.numHashes,
+      (unsigned)(rules.bloomFilter != nullptr), (unsigned)ESP.getFreeHeap(),
       (unsigned)ESP.getFreePsram());
   Serial.flush();
 
@@ -1525,15 +1441,20 @@ void setup() {
   loadDnsCfg();
   beginWifiAttempt();
   lastDashMs = millis();
-  lastPeriodicPullMs = millis();
+  autoUpdate.reset(millis());
 }
 
 void loop() {
   uint32_t loopStarted=micros();
-  if(restartAt && int32_t(millis()-restartAt)>=0) { cancelDownload=true; trackerSave(true); ESP.restart(); }
+  if(restartAt && int32_t(millis()-restartAt)>=0) {
+    cancelDownload=true;
+    if(!trackerSave(true)) Serial.println("[FS] 重启前累计统计保存失败，保留上次记录");
+    ESP.restart();
+  }
   // 收尾仍在进行中的面板刷新。一帧流式写入完成后，玻璃面板还需要
   // 约 15 s 才能稳定，这段时间就花在这里而不是绘图调用内部，
   // 因此 DNS 仍能持续得到应答。
+  serviceWifi();
   web.handleClient();
   serviceDownload();
   serviceUploads();
@@ -1542,8 +1463,6 @@ void loop() {
   uint32_t now = millis();
   static uint32_t cacheSweep=0;
   if(now-cacheSweep>=1000) { dnsCache.expire(now); cacheSweep=now; }
-
-  trackerServiceClock(now);
 
   // BOOT 键使用非阻塞去抖；按住或松开时仍服务 DNS/HTTP。
   static bool rawPressed = false;
@@ -1590,16 +1509,10 @@ void loop() {
     lastDashMs = now;
   }
 
-  // 定期拉取黑名单，只在 DNS 已经安静下来之后执行。
-  if (!portalMode && WiFi.status() == WL_CONNECTED &&
-      updateIntervalH > 0 && updateUrl.length() &&
-      uint64_t(now - lastPeriodicPullMs) >= uint64_t(updateIntervalH) * 3600000ULL &&
-      now - lastDnsActivityMs > REMOTE_FETCH_IDLE_MS) {
-    fetchBlocklist(updateUrl);
-    lastPeriodicPullMs = now;
+  if(!portalMode && networkStarted && !restartAt && updateOwner==UpdateOwner::None &&
+     updateUrl.length() && autoUpdate.due(now,updateIntervalH,lastDnsActivityMs)) {
+    autoUpdate.attempted(now,fetchBlocklist(updateUrl));
   }
-
-  serviceWifi();
 
   // 心跳。控制台只有一个（USB CDC 端口），AP 模式下也没有任何
   // 其他日志，因此这行状态信息让设备在没有调试器的情况下依然
@@ -1612,13 +1525,14 @@ void loop() {
     LOG("[HB] up %lus ip %s wl %d boot %u dom %lu bl %uKB q %lu blk %lu/%lu top %s %lu heap %u ps %u\n",
         (unsigned long)deviceUptimeSec(), deviceIpStr(), (int)WiFi.status(),
         (unsigned)g_bootReason,
-        (unsigned long)numHashes, (unsigned)(bloomBits / 8 / 1024),
-        (unsigned long)trackerAllTimeTotal(), (unsigned long)trackerAllTimeBlocked(),
+        (unsigned long)rules.numHashes, (unsigned)(rules.bloomBits / 8 / 1024),
+        (unsigned long)(trackerAllTimeBlocked()+trackerAllTimeAllowed()), (unsigned long)trackerAllTimeBlocked(),
         (unsigned long)trackerTodayBlocked(), top.domain[0] ? top.domain : "-",
         (unsigned long)top.count, (unsigned)ESP.getFreeHeap(),
         (unsigned)ESP.getFreePsram());
   }
 
-  trackerSave();
+  if(fsReady && updateOwner==UpdateOwner::None && !trackerSave())
+    Serial.println("[FS] 累计统计保存失败，保留上次记录");
   uint32_t elapsedUs=micros()-loopStarted; if(elapsedUs>maxLoopUs) maxLoopUs=elapsedUs;
 }

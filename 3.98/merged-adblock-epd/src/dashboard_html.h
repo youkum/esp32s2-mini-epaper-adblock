@@ -169,9 +169,9 @@ async function load(){
   loading=true;
   try {
   var d;
-  try{ var r=await fetch("/stats",{cache:"no-store"}); d=await r.json(); }catch(e){ $("sd").className="dot off"; return }
+  try{ var r=await fetch("/stats",{cache:"no-store"}); if(!r.ok)throw Error(); d=await r.json(); }catch(e){ $("sd").className="dot off"; return }
   TK=d.token;
-  $("sd").className="dot"; $("ip").textContent=d.ip; $("wifi").textContent=d.wifi||"未连接";
+  $("sd").className=d.dnsReady?"dot":"dot off"; $("ip").textContent=d.ip; $("wifi").textContent=d.wifi||"未连接";
   var tot=d.todayBlocked+d.todayAllowed;
   var rate=tot?(d.todayBlocked*100/tot).toFixed(1):"0.0";
   $("stats").innerHTML=tile("今日拦截",fmt(d.todayBlocked))+
@@ -196,15 +196,22 @@ async function load(){
   $("custom").innerHTML=d.custom.length?d.custom.map(function(x){return '<span class="chip">'+esc(x)+'<b data-domain="'+esc(x)+'">×</b></span>'}).join(""):
     '<span class="mut">暂无自定义规则</span>';
   document.querySelectorAll("b[data-domain]").forEach(function(b){b.addEventListener("click",function(){unb(b.dataset.domain)})});
-  $("dev").innerHTML=kv("运行时间",d.uptime)+kv("面板状态",esc(d.panel)+"（"+d.panelRows+"/552）")+kv("面板错误",esc(d.panelError))+kv("面板故障次数",d.panelFaults)+kv("缓存命中 / 未命中",d.cacheHits+" / "+d.cacheMisses)+kv("上游重试 / 超时",d.dnsRetries+" / "+d.dnsTimeouts)+kv("拒绝异常包",d.dnsRejected)+kv("最大 loop 用时",(d.maxLoopUs/1000).toFixed(1)+" ms")+kv("OTA 状态",esc(d.otaStatus))+kv("OTA 分区容量",fmt(d.otaCapacity)+" 字节")+kv("文件系统剩余",fmt(d.fsFree)+" 字节")+kv("布隆过滤器",d.bloom)+kv("待处理查询",d.pending)+
+  $("dev").innerHTML=kv("运行时间",d.uptime)+kv("面板状态",esc(d.panel)+"（"+d.panelRows+"/552）")+kv("面板错误",esc(d.panelError))+kv("面板故障次数",d.panelFaults)+kv("DNS 服务",d.dnsReady?"已就绪":"未就绪")+kv("DNS 绑定失败",fmt(d.dnsBindFailures))+
+    kv("DNS 缓存命中 / 未命中",fmt(d.cacheHits)+" / "+fmt(d.cacheMisses))+kv("主表缓存命中 / 查表",fmt(d.ruleCacheHits)+" / "+fmt(d.ruleSearches))+kv("主表读取错误",fmt(d.ruleReadErrors))+kv("上游重试 / 超时",d.dnsRetries+" / "+d.dnsTimeouts)+kv("拒绝异常包",d.dnsRejected)+kv("最大 loop 用时",(d.maxLoopUs/1000).toFixed(1)+" ms")+kv("OTA 状态",esc(d.otaStatus))+kv("OTA 分区容量",fmt(d.otaCapacity)+" 字节")+kv("文件系统剩余",d.fsReady?fmt(d.fsFree)+" 字节":"挂载失败，配置无法保存")+kv("布隆过滤器",d.bloom)+kv("待处理查询",d.pending)+
     kv("累计查询",fmt(d.allowed+d.blocked))+kv("累计放行",fmt(d.allowed))+kv("设备地址",d.ip);
   $("upinfo").innerHTML=kv("最近更新",esc(d.upstat))+kv("下载 / 上传进度",fmt(d.updateBytes)+" / "+(d.updateTotal?fmt(d.updateTotal):"未知")+" 字节")+kv("HTTPS CA",d.caConfigured?"已配置":"未配置")+
-    kv("自动更新",(d.upiv>0?'<span class="tag ok">每 '+d.upiv+' 小时</span>':'<span class="tag off">已关闭</span>'));
+    kv("自动更新",(d.upurl&&d.upiv>0?'<span class="tag ok">每 '+d.upiv+' 小时</span>':'<span class="tag off">已关闭</span>'));
   if(!upInit){ $("upurl").value=d.upurl||""; $("upiv").value=String(d.upiv); $("dns1").value=d.dnsPrimary; $("dns2").value=d.dnsSecondary; upInit=true; }
   $("wform").action="/setwifi?token="+encodeURIComponent(TK);
   } finally { loading=false; }
 }
-async function ban(ip){ await fetch("/ban?token="+TK+"&ip="+encodeURIComponent(ip)); toast("已更新"); load() }
+async function ban(ip){
+  try {
+    var r=await fetch("/ban?token="+encodeURIComponent(TK)+"&ip="+encodeURIComponent(ip));
+    if(!r.ok){toast((await r.text())||"封禁操作失败");return;}
+    toast("已更新"); load();
+  } catch(e){toast("连接中断，请刷新确认封禁状态");}
+}
 async function addB(){ var d=$("d2").value.trim(); if(!d) return; var r=await fetch("/addblock?token="+TK+"&d="+encodeURIComponent(d)); if(r.ok)$("d2").value=""; toast(await r.text()); load() }
 async function unb(d){ var r=await fetch("/unblock?token="+TK+"&d="+encodeURIComponent(d)); toast(await r.text()); load() }
 async function saveUp(){ var r=await fetch("/setupdate?token="+TK+"&url="+encodeURIComponent($("upurl").value.trim())+"&iv="+$("upiv").value); toast(await r.text()); load() }

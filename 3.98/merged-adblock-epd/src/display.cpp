@@ -130,12 +130,6 @@ int textWidthUtf8(const char* msg, int scale) {
   return w - scale;
 }
 
-int utf8Len(const char* msg) {
-  int n = 0;
-  for (const char* p = msg; p && *p; n++) p += ((uint8_t)*p >= 0xE0) ? 3 : 1;
-  return n;
-}
-
 // ── 分带画布（banded canvas）─────────────────────────────────
 // colorBuf 只保存面板的一个分带，而非整幅画面。行地址按旋转前空间
 // 计算：逻辑行 py 对应旋转前行 H-1-py，分带从 s_bandRBase 开始。
@@ -255,18 +249,19 @@ void fillRectColor(int x, int y, int w, int h, uint8_t color) {
   // 若不提前返回，其每个像素都会被遍历一遍，然后才在循环内被裁掉。
   if (w <= 0 || !rowsHitBand(y, h)) return;
 
-  for (int py = y; py < y + h; py++) {
-    if (py < 0 || py >= H) continue;
-    for (int px = x; px < x + w; px++) {
-      if (px < 0 || px >= W) continue;
-
-      int rpx = W - 1 - px;
-      int r   = (H - 1 - py) - s_bandRBase;   // 分带内的行号
-      if (r < 0 || r >= s_bandRows) continue;
-
-      int pos = r * (W / 4) + rpx / 4;
-      int shift = 6 - ((rpx % 4) * 2);
-      colorBuf[pos] = (colorBuf[pos] & ~(0x03 << shift)) | (color << shift);
+  int top,bottom;
+  bandYRanges(&top,&bottom);
+  const int left=x<0?0:x, right=x+w>W?W:x+w;
+  if(left>=right)return;
+  const uint8_t packed=uint8_t(color*0x55);
+  for(int py=y<top?top:y;py<y+h && py<=bottom;++py) {
+    // 两侧不足四像素时沿用逐点绘制，中间完整字节直接填充。
+    int first=left,last=right;
+    while(first<last && (first&3))plotPixel(first++,py,color);
+    while(first<last && (last&3))plotPixel(--last,py,color);
+    if(first<last) {
+      const int row=H-1-py-s_bandRBase;
+      memset(colorBuf+row*BAND_ROW_BYTES+(W-last)/4,packed,(last-first)/4);
     }
   }
 }

@@ -73,7 +73,6 @@ static const uint32_t DASH_IDLE_REFRESH_MS = 30UL * 60UL * 1000UL;
 #define AP_SSID_DEFAULT   "AdBlock-Setup"
 static const int WIFI_TIMEOUT = 15000;      // ms
 static const uint32_t LIVE_WIFI_RETRY_MS = 30000;  // 调用 WiFi.reconnect() 之前的退避等待
-static const uint32_t HTTP_TIMEOUT_MS = 30000;
 #define NTP_UTC_OFFSET  (8 * 3600)
 
 // 配置按键的去抖时间，避免机械抖动被计为一次按压。
@@ -89,12 +88,6 @@ static const uint32_t BTN_POLL_MS        = 20;
 // 放弃已存凭据并自行打开配置门户。守着一个根本不该连的网络
 // 反复重试，还不如直接向人要一个新密码。
 static const uint8_t WIFI_RETRY_BEFORE_PORTAL = 6;
-
-// 面板把「无 WiFi」提示多显示这么多秒，之后才自行转入配置
-// 门户。无论走哪条路，设备此时都已无法充当 sinkhole，所以这个
-// 提示只是给人一个去修路由器的机会；超过时限后它转而让自己
-// 变得可访问。
-static const uint32_t WIFI_GIVEUP_MS = 300000;
 
 // ── DNS 引擎 ─────────────────────────────────────────────────
 static const char* DNS_HOSTNAME = "adblock";

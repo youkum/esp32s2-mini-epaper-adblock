@@ -26,9 +26,6 @@ int textWidth(int charCount, int scale);
 // UTF-8 字符串的像素宽度，中文字模按全宽计算。
 int textWidthUtf8(const char* msg, int scale);
 
-// UTF-8 字符串的字符数（不是字节数）。
-int utf8Len(const char* msg);
-
 // ── 分带画布（banded canvas）─────────────────────────────────
 // 把各绘制辅助函数指向 epdSendFrame() 即将流式输出的分带。`buf` 保存
 // 从旋转前行 `rBase` 开始的 `rows` 个旋转前行，并已被清成白色。

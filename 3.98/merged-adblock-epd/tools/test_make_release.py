@@ -2,10 +2,12 @@
 """验证合成镜像不会静默漏掉文件系统或接受超过分区容量的产物。"""
 
 from pathlib import Path
+import os
 import tempfile
+from unittest.mock import patch
 import unittest
 
-from make_release import collect_images, image_layout
+from make_release import build_directory, collect_images, image_layout
 
 
 class ReleaseTests(unittest.TestCase):
@@ -23,6 +25,12 @@ class ReleaseTests(unittest.TestCase):
             full = path if path.is_absolute() else self.root / path
             full.parent.mkdir(parents=True, exist_ok=True)
             full.write_bytes(b"image")
+
+    def test_build_directory(self):
+        for base in ("", "custom", str(self.root.parent / "external")):
+            with patch.dict(os.environ, {"PLATFORMIO_BUILD_DIR": base}), self.subTest(base=base):
+                expected = self.root / (base or ".pio/build") / "s2mini"
+                self.assertEqual(build_directory(self.root), expected)
 
     def test_offsets_follow_partition_table(self):
         self.assertEqual(self.layout[-1][:2], (0x260000, 0x190000))

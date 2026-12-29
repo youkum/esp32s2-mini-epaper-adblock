@@ -1,40 +1,14 @@
 #!/usr/bin/env python3
-"""Preprocess hosts/domain blocklists into a sorted truncated-FNV-1a hash blob
-with an embedded Bloom filter, for the ESP32-C3 ad-blocker.
+"""将 hosts 或域名列表编译为 ESP32-S2 固件使用的 CADB v1 文件。
 
-The output file format (v1):
-
-  Header (20 bytes):
-    [0..3]   magic 'CADB' (0x43 0x41 0x44 0x42)
-    [4]      version (1)
-    [5]      hash_bytes (5 — must match firmware)
-    [6..9]   num_hashes  (uint32 LE) — number of sorted hash entries
-    [10..13] bloom_bits  (uint32 LE) — number of bits in the Bloom filter
-    [14]     bloom_k     (uint8)     — number of hash functions per insert
-    [15..19] reserved    (5 zero bytes)
-
-  Bloom filter: ceil(bloom_bits / 8) bytes
-  Hash table:   num_hashes * hash_bytes bytes (sorted, little-endian)
-
-The Bloom filter is loaded into RAM on the device and used as a fast pre-filter:
-~93% of non-blocked queries skip the flash binary search entirely.
-
-Usage: build_blocklist.py [out.bin] [src ...]
-  src = local file or URL. With none given, downloads a balanced daily-driver set
-  (StevenBlack base + Hagezi Light) ~= 200k domains: blocks ads/trackers/malware
-  but leaves WhatsApp/Instagram/social/messaging working.
-
-  For the aggressive "test the limits" build (~500k, also blocks social/messaging):
-    build_blocklist.py blocklist.bin \\
-      https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/fakenews-gambling-porn-social/hosts \\
-      https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/ultimate-onlydomains.txt
-
-  --bloom-bits N   override Bloom filter size (default: 1048576 = 128 KB)
-  --no-bloom       skip Bloom filter (header bloom_bits=0)
+20 字节头部为魔数 CADB、版本号、哈希宽度、4 字节记录数、4 字节 Bloom 位数、
+1 字节探测次数及 5 个保留字节。随后是向上取整的 Bloom 字节和升序 40 位哈希表。
+数值均为小端序。省略来源时使用 StevenBlack 和 HaGeZi Light。
 """
+from array import array
 import sys, os, math, urllib.request, argparse, tempfile
 
-HASH_BYTES = 5                          # 40-bit hashes — must match firmware
+HASH_BYTES = 5                          # 40 位，必须与固件一致
 MASK = (1 << (HASH_BYTES * 8)) - 1
 FNV_OFFSET = 0xcbf29ce484222325
 FNV_PRIME  = 0x100000001b3
@@ -43,7 +17,7 @@ MAGIC = b'CADB'
 VERSION = 1
 HEADER_SIZE = 20
 
-DEFAULT_BLOOM_BITS = 1 << 20            # 128 KB — good for up to ~250k domains
+DEFAULT_BLOOM_BITS = 1 << 20            # 128 KiB
 
 DEFAULT_SOURCES = [
     'https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts',
@@ -51,14 +25,14 @@ DEFAULT_SOURCES = [
 ]
 
 def fnv64(b: bytes) -> int:
-    """Full 64-bit FNV-1a hash (used for Bloom filter double-hashing)."""
+    """完整的 64 位 FNV-1a 哈希，用于 Bloom 双重哈希。"""
     h = FNV_OFFSET
     for c in b:
         h = ((h ^ c) * FNV_PRIME) & U64
     return h
 
 def fnv40(b: bytes) -> int:
-    """40-bit truncated FNV-1a hash (used for the sorted flash hash table)."""
+    """截取低 40 位用于排序后的主表。"""
     return fnv64(b) & MASK
 
 def norm(d: str) -> str:
@@ -67,9 +41,11 @@ def norm(d: str) -> str:
 
 def read_source(src: str) -> str:
     if os.path.exists(src):
-        return open(src, errors='ignore').read()
-    print(f'  downloading {src} ...', file=sys.stderr)
-    return urllib.request.urlopen(src, timeout=180).read().decode('utf-8', 'ignore')
+        with open(src, encoding='utf-8', errors='ignore') as source:
+            return source.read()
+    print(f'  正在下载 {src} ...', file=sys.stderr)
+    with urllib.request.urlopen(src, timeout=180) as source:
+        return source.read().decode('utf-8', 'ignore')
 
 def optimal_k(num_items: int, bloom_bits: int) -> int:
     if num_items == 0 or bloom_bits == 0:
@@ -78,7 +54,7 @@ def optimal_k(num_items: int, bloom_bits: int) -> int:
     return max(1, min(k, 30))
 
 def bloom_positions(h64: int, bloom_bits: int, k: int):
-    """Double hashing: g_i = (h1 + i * h2) % m."""
+    """双重哈希公式为 g_i = (h1 + i * h2) % m."""
     h1 = h64 & 0xFFFFFFFF
     h2 = (h64 >> 32) & 0xFFFFFFFF
     if h2 == 0:
@@ -87,12 +63,12 @@ def bloom_positions(h64: int, bloom_bits: int, k: int):
         yield (h1 + i * h2) % bloom_bits
 
 def main():
-    ap = argparse.ArgumentParser(description='Build ESP32-C3 ad-blocker blocklist.bin')
-    ap.add_argument('out', nargs='?', default='blocklist.bin', help='output file')
-    ap.add_argument('sources', nargs='*', help='local files or URLs (default: StevenBlack + Hagezi Light)')
+    ap = argparse.ArgumentParser(description='构建 ESP32-S2 使用的 blocklist.bin')
+    ap.add_argument('out', nargs='?', default='blocklist.bin', help='输出文件')
+    ap.add_argument('sources', nargs='*', help='本地文件或 URL，默认使用 StevenBlack 和 HaGeZi Light')
     ap.add_argument('--bloom-bits', type=int, default=DEFAULT_BLOOM_BITS,
-                    help=f'Bloom filter size in bits (default: {DEFAULT_BLOOM_BITS} = 128 KB)')
-    ap.add_argument('--no-bloom', action='store_true', help='skip Bloom filter')
+                    help=f'Bloom 位数，默认为 {DEFAULT_BLOOM_BITS} 位，即 128 KiB')
+    ap.add_argument('--no-bloom', action='store_true', help='省略 Bloom 过滤器')
     args = ap.parse_args()
 
     sources = args.sources if args.sources else DEFAULT_SOURCES
@@ -121,33 +97,32 @@ def main():
     if not domains:
         ap.exit(1, "来源没有有效域名，保留旧输出\n")
 
-    # Compute 40-bit hashes for the sorted flash table
-    domain_list = sorted(domains)
-    hash_to_domains = {}
-    for d in domain_list:
-        h40 = fnv40(d.encode())
-        hash_to_domains.setdefault(h40, []).append(d)
-
-    uniq_hashes = sorted(hash_to_domains.keys())
+    # 每个域名只算一次 FNV。只有实际冲突的键需要域名列表。
+    source_count = len(domains)
+    first = {}
+    collisions = {}
+    full_hashes = array('Q')
+    for domain in domains:
+        full = fnv64(domain.encode())
+        if bloom_bits:
+            full_hashes.append(full)
+        key = full & MASK
+        if key in first:
+            collisions.setdefault(key, [first[key]]).append(domain)
+        else:
+            first[key] = domain
+    uniq_hashes = sorted(first)
     num_hashes = len(uniq_hashes)
-    collisions = num_hashes - len(uniq_hashes)  # always 0 since we dedup
-    colliding_domains = []
-    for h, doms in hash_to_domains.items():
-        if len(doms) > 1:
-            colliding_domains.append((h, doms))
+    del first, domains, data
 
-    # Build Bloom filter (if enabled)
-    k = optimal_k(num_hashes, bloom_bits) if bloom_bits > 0 and num_hashes > 0 else 0
-    bloom_bytes = bytearray()
-    if bloom_bits > 0 and k > 0:
-        bloom_arr = bytearray((bloom_bits + 7) // 8)
-        for d in domain_list:
-            h64 = fnv64(d.encode())
-            for pos in bloom_positions(h64, bloom_bits, k):
-                bloom_arr[pos >> 3] |= (1 << (pos & 7))
-        bloom_bytes = bloom_arr
+    # 即使两个域名的低 40 位相同，也要将各自的完整哈希放入 Bloom。
+    k = optimal_k(num_hashes, bloom_bits)
+    bloom_bytes = bytearray((bloom_bits + 7) // 8)
+    for full in full_hashes:
+        for pos in bloom_positions(full, bloom_bits, k):
+            bloom_bytes[pos >> 3] |= 1 << (pos & 7)
 
-    # Write binary: header + bloom + hash table
+    # 临时文件与目标同目录，全部写完并关闭后再替换。
     out_dir = os.path.dirname(os.path.abspath(args.out))
     fd, staged = tempfile.mkstemp(prefix='.blocklist-', dir=out_dir)
     try:
@@ -177,18 +152,19 @@ def main():
     if bloom_bits > 0 and k > 0 and num_hashes > 0:
         fpr = (1 - math.exp(-k * num_hashes / bloom_bits)) ** k
 
-    print(f'source domains   : {len(domains):,}')
-    print(f'hash entries     : {num_hashes:,}  ({HASH_BYTES}-byte / {HASH_BYTES*8}-bit)')
-    print(f'collisions       : {len(colliding_domains)}  (domain pairs sharing a 40-bit hash -> over-block)')
-    if colliding_domains:
+    print(f'来源域名 {source_count:,} 条')
+    print(f'主表记录 {num_hashes:,} 条，每条 {HASH_BYTES} 字节')
+    print(f'低 40 位相同的哈希组 {len(collisions):,} 个')
+    if collisions:
         coll_path = args.out + '.collisions.txt'
-        with open(coll_path, 'w') as cf:
-            for h, doms in sorted(colliding_domains):
+        with open(coll_path, 'w', encoding='utf-8') as cf:
+            for h, doms in sorted(collisions.items()):
+                doms.sort()
                 cf.write(f'0x{h:010x}: {", ".join(doms)}\n')
-        print(f'  (details -> {coll_path})')
-    print(f'bloom filter     : {bloom_kb:.0f} KB, k={k}, FPR~{fpr:.1%}')
-    print(f'flash blob       : {blob_size:,} bytes  ({blob_size/1024/1024:.2f} MB)  -> {args.out}')
-    print(f'lookup           : ~{math.ceil(math.log2(max(num_hashes,2)))} flash reads/query (bloom miss = 0)')
+        print(f'  明细见 {coll_path}')
+    print(f'Bloom 过滤器 {bloom_kb:.0f} KiB，k={k}，估算误报率 {fpr:.1%}')
+    print(f'生成 {args.out}，共 {blob_size:,} 字节（{blob_size/1024/1024:.2f} MiB）')
+    print(f'单次二分查找最多读取 {num_hashes.bit_length()} 次，Bloom 排除时无需读取主表')
 
 if __name__ == '__main__':
     main()
