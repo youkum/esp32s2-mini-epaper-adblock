@@ -108,32 +108,29 @@ python -m platformio run -d 3.98/merged-adblock-epd -e s2mini
 
 ## 下载 / 发行版
 
-### v1.3.2 候选版 · 2026-12-29
+### 最新正式版 [v1.3.2](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/tag/v1.3.2) · 2026-12-29
 
-从 [GitHub Actions](https://github.com/youkum/esp32s2-mini-epaper-adblock/actions/workflows/firmware.yml)
-选择对应提交的成功运行，登录后下载 `s2mini-test-firmware`。解压后先看 `BUILD.txt`，
-按同包 `SHA256SUMS.txt` 核对文件。构建附件有保留期限，过期后可按[指南第 13 节](GUIDE.md#13-构建合成发行镜像)重建。
-**本版待真机验证，未替代正式发行版。**
+| 场景 | 下载 | 注意事项 |
+|---|---|---|
+| 已有同分区设备升级 | [firmware.bin](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/download/v1.3.2/firmware.bin) | 通过网页「设备」卡片升级，保留 NVS 和 LittleFS |
+| 首次部署或重新初始化 | [firmware-merged.bin](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/download/v1.3.2/firmware-merged.bin) | 串口从 `0x0` 写入，**覆盖配置**，不可用于 Web OTA |
+| 仅更新默认规则 | [blocklist.bin](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/download/v1.3.2/blocklist.bin) | 在「规则更新」卡片上传 |
+| 检查文件 | [SHA256SUMS.txt](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/download/v1.3.2/SHA256SUMS.txt) | 上传前比对同版文件名和 SHA-256 |
+
+本版沿用 [GitHub Actions 第 9 次构建](https://github.com/youkum/esp32s2-mini-epaper-adblock/actions/runs/52434169992) 的镜像。
+本地及云端编译、桌面回归和镜像校验通过。**本版尚未在真机上验收**，建议先用单台终端验证。
 
 - DNS 重复查询复用 128 槽主表缓存。主机模拟连续查询 100 次 `doubleclick.net`，主表读取调用由 1,700 次降到 17 次。实际网络延迟仍需上板测量。
-- 同一工具链下，静态 RAM 从 97,948 降至 95,644 字节，应用镜像从 1,032,368 降至 1,031,712 字节。分区、GPIO 和 CADB v1 格式保持兼容。
+- Windows 同一工具链对照中，静态 RAM 从 97,948 降至 95,644 字节，应用镜像从 1,032,368 降至 1,031,712 字节。分区、GPIO 和 CADB v1 格式保持兼容。
 - 挂载失败时保留文件系统，写入失败保留旧配置。新增 DNS 绑定、查表和读取错误指标，改进自动更新调度、跨日统计和面板故障后的补刷。
 
 参阅[本版变更与校验值](docs/releases/v1.3.2.md)、[构建验证](docs/BUILD-VERIFICATION.md)及[真机验收清单](docs/HARDWARE-TEST-CHECKLIST.md)。
 
-### 正式版 [v1.3.1](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/tag/v1.3.1)
+[正式版附件](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/tag/v1.3.2)还提供 LittleFS、分区烧写包、文档许可包和 `release-metadata.json`。
+历史黑名单和字体的来源限制见[第三方声明](THIRD-PARTY-NOTICES.md)。
 
-以下为正式版附件。2026-11-23 的设备反馈见[历史更新说明](docs/releases/v1.3.1.md)和[实机记录](docs/HARDWARE-TEST-2026-11-21.md)。
-
-- **首次部署 / 重新初始化**：下载 `firmware-merged.bin`，从 `0x0` 烧写，会覆盖已有配置。
-- **已有设备 Web OTA**：下载 `firmware.bin`，在控制台上传应用程序。
-- **仅更新列表**：下载 `blocklist.bin`，在规则更新卡片上传。
-- **手动分区烧写 / 调试**：使用 `esp32s2-flash-v1.3.1.zip` 或 `esp32s2-debug-v1.3.1.zip`。
-- **校验和与许可资料**：下载 `SHA256SUMS.txt`、`release-metadata.json` 和 `release-docs-v1.3.1.zip`。
-
-历史 Release 不随 `master` 的源码提交自动更新。自行构建的验收记录见
-[构建验证记录](docs/BUILD-VERIFICATION.md)；对外发布新镜像前核对
-[第三方声明](THIRD-PARTY-NOTICES.md)。
+回退时可参考[上一正式版 v1.3.1](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/tag/v1.3.1)和[历史实机记录](docs/HARDWARE-TEST-2026-11-21.md)。
+后续 `master` 的测试构建保存在 [GitHub Actions](https://github.com/youkum/esp32s2-mini-epaper-adblock/actions/workflows/firmware.yml)，不会替换正式版附件。
 
 > 全新烧写的合成镜像**没有 `/auth.cfg`**，因此设备首次启动会生成一个新的
 > 随机管理员密码——从串口控制台读取。

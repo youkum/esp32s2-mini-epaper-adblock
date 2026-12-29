@@ -93,6 +93,6 @@ node tools/check_font.js
 原生测试需 g++ / clang++，或 `--compiler C:/工具路径/zig.exe`。测试显式开启断言，
 不能用 `NDEBUG` 空断言制造通过。新状态、配置及接口见根目录指南第 18 节，
 实机记录和后续回归项目见[验收清单](../../docs/HARDWARE-TEST-CHECKLIST.md)。
-2026-12-29 的 [v1.3.2 候选版](../../docs/releases/v1.3.2.md)提供独立的应用、合成和文件系统镜像。
+2026-12-29 的 [v1.3.2 正式版](../../docs/releases/v1.3.2.md)提供独立的应用、合成和文件系统镜像。
 先看[文件选择与回退步骤](../../GUIDE.md#5-烧写)，按同包 `SHA256SUMS.txt` 核对文件。本轮数据与验收边界见
-[构建验证记录](../../docs/BUILD-VERIFICATION.md)，公开发行前仍需完成实机验收和许可核对。
+[构建验证记录](../../docs/BUILD-VERIFICATION.md)。本版实机验收仍待完成，历史生成资产的许可情况见[第三方声明](../../THIRD-PARTY-NOTICES.md)。

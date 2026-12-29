@@ -6,7 +6,7 @@
 构建、烧写、配置与故障排查。
 
 **已有固件文件**可从[第 5 节](#5-烧写)开始，按板型和升级方式选文件，再按[真机验收清单](docs/HARDWARE-TEST-CHECKLIST.md)记录结果。
-自行编译从第 3 节开始。候选版与历史正式版的下载入口见[项目首页](README.md#下载--发行版)。
+自行编译从第 3 节开始。正式版与历史版本的下载入口见[项目首页](README.md#下载--发行版)。
 
 > **阅读约定**：本文为中文说明，但**信号名、GPIO 编号、接口名、命令、路径、
 > 标识符等技术术语一律保留英文原文**，以免翻译造成歧义。例如 `EPD DC`
@@ -166,9 +166,8 @@ python -m platformio run -d 3.98/merged-adblock-epd -e s2mini
 | 单独初始化文件系统 | `littlefs.bin` | 覆盖 LittleFS 内的密码、规则和统计，普通升级用不到 |
 | 仅更换黑名单 | `blocklist.bin` | 控制台「规则更新」卡片，保留其余配置 |
 
-**Web OTA 只能选 `firmware.bin`。** 下载 Actions 的 `s2mini-test-firmware` 后解压，确认 `BUILD.txt`
-中的提交与所选构建相符。在解压目录核对所选文件的 SHA-256 与**同包** `SHA256SUMS.txt` 对应行，
-忽略字母大小写。不同构建之间不要混用摘要。有任何不符就停止刷写并重新获取文件。
+**Web OTA 只能选 `firmware.bin`。** 从 [v1.3.2 正式版](https://github.com/youkum/esp32s2-mini-epaper-adblock/releases/tag/v1.3.2)下载所需文件和 `SHA256SUMS.txt`，
+核对同名文件的 SHA-256，忽略字母大小写。若使用 Actions 测试包，请先核对 `BUILD.txt` 中的源码提交，再用该包的校验文件。不同构建之间不要混用摘要。有任何不符就停止刷写并重新获取文件。
 
 ```powershell
 Get-FileHash -Algorithm SHA256 -LiteralPath .\firmware.bin
@@ -203,7 +202,7 @@ python -m platformio run -d 3.98/merged-adblock-epd -e s2mini -t uploadfs --uplo
 
 ### 方式 B — 使用已校验的合成镜像首次部署
 
-仅在空白板或已经备份并决定重新初始化时使用。进入解压后存放 `firmware-merged.bin` 的目录，
+仅在空白板或已经备份并决定重新初始化时使用。进入存放 `firmware-merged.bin` 的目录，
 将 `COM3` 替换为设备的实际端口。自行合成请先完成[第 13 节](#13-构建合成发行镜像)，再进入固件工程目录。
 
 ```bash
@@ -657,7 +656,7 @@ python 3.98/merged-adblock-epd/tools/make_release.py
 
 ## 18. v1.3.2 部署与回归检查
 
-2026-12-29 的 v1.3.2 仍待真机验收，正式版为 v1.3.1。参见[候选版说明](docs/releases/v1.3.2.md)与[刷写步骤](#5-烧写)。
+2026-12-29 发布的 v1.3.2 正式版已通过编译和桌面回归，仍待真机验收。参见[正式版说明](docs/releases/v1.3.2.md)与[刷写步骤](#5-烧写)。
 上传时可填写对应 `firmware.bin` 的 SHA-256；即使未填写摘要，也必须通过
 完整长度、ESP32-S2 头部和 ESP-IDF 应用镜像校验才激活。OTA 失败不重启；成功响应后
 延后重启。未启用未认证的 ArduinoOTA 服务，升级入口为 Web 或串口。
@@ -691,7 +690,7 @@ C++ 测试编译固件共享算法与真实面板驱动，以模拟 GPIO / 时�
 不是另一份 Python 实现。测试不覆盖真实电气时序、无线网络 / TLS 握手及掉电行为。
 2026-11-21 起已完成完整烧写、启动自检、密码持久化及屏幕目视检查；阶段日志版本
 经过应用升级和软件复位，两轮各完成两帧正常刷新。2026-11-23 用户确认当前设备
-测试没有问题，见[历史实机记录](docs/HARDWARE-TEST-2026-11-21.md)。v1.3.2 的源码与构建验证
+测试没有问题，见[历史实机记录](docs/HARDWARE-TEST-2026-11-21.md)。v1.3.2 正式版的源码与构建验证
 已完成，但屏幕空闲刷新、统计保存、上传并发和长跑仍需按
 [实机验收清单](docs/HARDWARE-TEST-CHECKLIST.md)继续验证。
 
